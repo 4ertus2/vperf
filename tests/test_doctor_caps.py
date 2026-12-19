@@ -194,3 +194,35 @@ def test_sample_spread_probe_accepts_samples_that_cover_a_window(monkeypatch):
 
     assert ok, detail
     assert "20 samples" in detail
+
+
+def test_sample_spread_probe_keeps_the_event_busy(monkeypatch):
+    """A cycles event samples execution, not elapsed time.
+
+    `sleep` retires no cycles, so the old placeholder reported "0 samples" on a
+    host whose PMU was delivering hundreds per second; doctor then warned that
+    profiles from the host were a single instant. The probe has to keep the
+    workload executing for the whole window to measure what it claims to.
+    """
+    calls: dict[str, list[str]] = {}
+
+    class _Ok:
+        returncode = 0
+        ok = True
+        stdout = ""
+        stderr = ""
+
+    def fake_run_perf(args, timeout=None):
+        if args[0] == "record":
+            calls["args"] = list(args)
+        return _Ok()
+
+    monkeypatch.setattr(doctor, "run_perf", fake_run_perf)
+    doctor.probe_sampling_spread("cycles:P")
+
+    args = calls["args"]
+    assert args[args.index("--") + 1:args.index("--") + 3] == ["python3", "-c"]
+    code = args[-1]
+    assert "time.monotonic()" in code
+    assert "time.sleep" in code
+    assert "0.05" in code
