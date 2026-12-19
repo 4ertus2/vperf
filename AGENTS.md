@@ -464,10 +464,23 @@ on Intel), dTLB misses > 5M, page faults covering every 4 KiB page.
 make -C examples                                    # -> examples/bin/
 vperf run -- examples/bin/simd_levels_avx 2000000   # IPC ~2.9, L1-resident
 vperf run -- examples/bin/membound 268435456 1.5    # IPC ~0.14, miss storm
+vperf run -- examples/bin/matrix 2048 4 tiled       # IPC ~0.74 vs ~0.36 naive
+vperf run -- examples/bin/matrix 2048 4 slow        # strided i-j-k; ~105 s at 2048
+vperf run -- examples/bin/matrix 2048 1 serial      # one thread; ~5.0 s at 2048
+vperf run -- examples/bin/matrix 2048 4 transposed  # Bᵀ + 4x4 unroll; ~0.86 s
 bench/clickbench_profiles.sh --engine both          # sequential; never parallel
 bench/clear-caches.py                               # fadvise DONTNEED + mincore verify
 LABEL=ik_llama bench/llama_cpp_profile.sh -t 8 -n 100
 ```
+
+`examples/matrix.cpp` is an original matrix-multiply workload with runtime-selectable
+naive, cache-tiled, strided i-j-k, serial and transposed kernels
+(`matrix N THREADS [naive|tiled|slow|serial|transposed]`). At `N=2048` on an i7-6600U,
+naive gives IPC 0.36 / LLC miss 35.8% and tiled 0.74 / 1.5%. The slow kernel walks a
+column of B per inner step like VTune's `multiply1` and takes 105 s here against 97 s
+for VTune's prebuilt binary. `serial` runs the naive loop on one thread (5.0 s);
+`transposed` transposes B and unrolls 4x4 (0.86 s). All five print the same checksum.
+The default `N=1024` keeps a profile short (0.36 s naive, 0.16 s tiled).
 
 `clear-caches.py` needs no root (`POSIX_FADV_DONTNEED` + `mincore`), so a run is *known* cold.
 Startup grace is per engine: `clickhouse-local` ~90 ms for its pool against a 140 ms cheapest

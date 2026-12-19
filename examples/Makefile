@@ -4,7 +4,7 @@ CXXFLAGS ?= -O3 -march=x86-64-v3 -std=c++17 -Wall -g -fno-omit-frame-pointer
 BINDIR   := bin
 SRCDIR   := .
 
-SOURCES_SIMPLE  := membound.cpp sleeper.cpp
+SOURCES_SIMPLE  := membound.cpp sleeper.cpp matrix.cpp
 TARGETS_SIMPLE  := $(SOURCES_SIMPLE:.cpp=)
 
 SOURCES_SIMD    := simd_levels.cpp
@@ -32,6 +32,10 @@ $(BINDIR)/membound: $(SRCDIR)/membound.cpp | $(BINDIR)
 
 $(BINDIR)/sleeper: $(SRCDIR)/sleeper.cpp | $(BINDIR)
 	$(CXX) $(CXXFLAGS) -o $@ $<
+
+# four threads by default; -pthread is needed for std::thread
+$(BINDIR)/matrix: $(SRCDIR)/matrix.cpp | $(BINDIR)
+	$(CXX) $(CXXFLAGS) -pthread -o $@ $<
 
 # simd tiers: same source, different flags + defines
 $(BINDIR)/simd_levels_scalar: $(SRCDIR)/simd_levels.cpp | $(BINDIR)
