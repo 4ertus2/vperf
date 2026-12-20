@@ -7,8 +7,9 @@ Verifies that vperf detects the expected hardware signatures:
 * ``membound`` -- dependent-load pointer chasing over 256 MiB:
                   low IPC, massive L1/L2/LLC misses, heavy dTLB (page)
                   misses, page faults from first-touch page mapping.
-* ``matrix``   -- matrix multiply with naive, tiled, strided, serial and
-                  transposed kernels; same FLOPs, contrasting hardware costs.
+* ``matrix``   -- matrix multiply with naive, tiled, strided, serial,
+                  transposed, f32 and f32-gemm kernels; contrasting types,
+                  layouts and hardware costs.
 
 The AMD Zen data-source events (ls_any_fills_from_sys.*) give true L2/LLC
 classification; on CPUs without them those assertions skip gracefully.
@@ -81,19 +82,20 @@ def membound_m(binaries) -> MetricsReport:
 @pytest.fixture(scope="module")
 def matrix_m(binaries) -> dict[str, MetricsReport]:
     # Counting only, N=2048: ~3 s naive, ~1.3 s tiled, ~5 s serial (one
-    # thread), ~0.9 s transposed. Slow is omitted: it takes ~100 s.
+    # thread), ~0.9 s transposed, ~0.6 s f32, ~0.4 s f32-gemm. Slow is
+    # omitted: it takes ~100 s.
     return {kernel: _profile(binaries, [binaries["matrix"], "2048", "4", kernel])
-            for kernel in ("naive", "tiled", "serial", "transposed")}
+            for kernel in ("naive", "tiled", "serial", "transposed", "f32", "f32-gemm")}
 
 
 class TestMatrixKernels:
-    """Memory access order and threading on the same multiplication.
+    """Memory access order, threading and precision on the same multiplication.
 
-    Measured on an i7-6600U at N=2048: naive IPC 0.36 / LLC miss 35.8%, tiled
-    IPC 0.74 / LLC miss 1.5%, serial 0.53 / 52.4% on one core, transposed 0.96 /
-    18.3% -- the same FLOPs, different access order and parallelism. The slow
-    i-j-k kernel takes 105 s, close to VTune's prebuilt sample. All five print
-    the same checksum.
+    Measured on an i7-6600U at N=2048: naive IPC 0.36 / LLC miss 35.4%, tiled
+    IPC 0.76 / 1.3%, serial 0.73 / 43.0% on one core, transposed 0.91 / 14.9%,
+    f32 1.20 / 30.1% and f32-gemm 0.58 / 19.6% with 2.2G retired instructions
+    against f32's 7.5G. The slow i-j-k kernel takes 105 s, close to VTune's
+    prebuilt sample. All seven print the same checksum.
     """
 
     def test_tiling_raises_ipc_and_cuts_llc_misses(self, matrix_m):
@@ -116,10 +118,26 @@ class TestMatrixKernels:
         assert serial.effective_cpu_util < 1.5
         assert naive.effective_cpu_util > serial.effective_cpu_util * 1.5
 
+    def test_f32_raises_ipc_and_cuts_cycles(self, matrix_m):
+        transposed, f32 = matrix_m["transposed"], matrix_m["f32"]
+        assert transposed.ipc and f32.ipc
+        assert f32.ipc > transposed.ipc * 1.15
+        assert transposed.cycles and f32.cycles
+        assert f32.cycles < transposed.cycles * 0.8
+
+    def test_register_gemm_cuts_instructions_and_cycles(self, matrix_m):
+        f32, gemm = matrix_m["f32"], matrix_m["f32-gemm"]
+        assert f32.instructions and gemm.instructions
+        assert gemm.instructions < f32.instructions * 0.6
+        assert f32.cycles and gemm.cycles
+        assert gemm.cycles < f32.cycles * 0.8
+        assert f32.elapsed and gemm.elapsed
+        assert gemm.elapsed < f32.elapsed * 0.9
+
     def test_all_kernels_agree_at_small_n(self, binaries):
-        # No profiling: just prove all five kernels do the same multiplication.
+        # No profiling: just prove all seven kernels do the same multiplication.
         checksums = {}
-        for kernel in ("naive", "tiled", "slow", "serial", "transposed"):
+        for kernel in ("naive", "tiled", "slow", "serial", "transposed", "f32", "f32-gemm"):
             r = subprocess.run([binaries["matrix"], "64", "4", kernel],
                                capture_output=True, text=True)
             assert r.returncode == 0
