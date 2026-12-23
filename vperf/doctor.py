@@ -338,7 +338,19 @@ def probe_sampling_spread(event: str, seconds: float = 6.0) -> tuple[bool, str]:
     still a recording - it is just not a time series.
     """
     data = "/tmp/vperf-spread-probe.data"
-    placeholder = ["sleep", f"{seconds:.0f}"]
+    # A cycles event only samples a task while it is *executing*: `sleep 6`
+    # retires no cycles, so that placeholder reported "0 samples" on a host
+    # whose PMU was delivering hundreds per second. Burn a short slice of every
+    # tick instead, keeping the workload alive for the whole window. On a
+    # virtualised PMU that bursts once and goes quiet the stamps still collapse
+    # into one instant, so the check still catches what it was written to catch.
+    placeholder = ["python3", "-c",
+                   "import time\n"
+                   f"end=time.monotonic()+{seconds:g}\n"
+                   "while time.monotonic()<end:\n"
+                   "    t=time.monotonic()\n"
+                   "    while time.monotonic()-t<0.05: pass\n"
+                   "    time.sleep(0.05)\n"]
     launched = time.clock_gettime(_sample_clock_id())
     r = run_perf(["record", "-o", data, "-F", "199", "-e", event, "--", *placeholder],
                  timeout=seconds + 30)

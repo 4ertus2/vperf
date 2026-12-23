@@ -206,7 +206,25 @@ signatures, used by the integration tests:
 make -C examples
 vperf run -- examples/bin/simd_levels_avx 2000000   # AVX2, L1-resident  -> IPC ~2.9
 vperf run -- examples/bin/membound 268435456 1.5    # 256 MiB chase      -> IPC ~0.14
+vperf run -- examples/bin/matrix 2048 4 tiled       # cache-blocked dgemm -> IPC ~0.74
+vperf run -- examples/bin/matrix 2048 4 slow        # strided i-j-k       -> ~105 s
+vperf run -- examples/bin/matrix 2048 1 serial      # one thread          -> ~5.0 s
+vperf run -- examples/bin/matrix 2048 4 transposed  # Bᵀ + 4x4 unroll     -> ~0.83 s
+vperf run -- examples/bin/matrix 2048 4 f32         # float transposed    -> ~0.54 s
+vperf run -- examples/bin/matrix 2048 4 f32-gemm    # 4x3 AVX2/FMA block   -> ~0.36 s
 ```
+
+`examples/bin/matrix N THREADS [naive|tiled|slow|serial|transposed|f32|f32-gemm]`
+multiplies two `N×N` matrices. The first five use `double`; `f32` and `f32-gemm`
+use `float`. At `N=2048` on a 4-core laptop, the naive loop reaches IPC ~0.36
+with a 36% LLC miss rate; `tiled` reaches ~0.76 and 1.3%. `slow` walks a column
+of B in the inner loop (VTune's `multiply1` order): ~105 s here, close to VTune's
+prebuilt sample at 97 s. `serial` ignores `THREADS` and runs the same i-k-j loop
+on one core (~5.0 s). `transposed` includes a serial transpose of B in the timed
+region (~0.83 s); `f32` is the same 4x4 unroll in float (~0.54 s, IPC ~1.20) and
+`f32-gemm` is an original 4x3 AVX2/FMA register-blocked kernel inspired by ggml's
+tinyBLAS (~0.36 s, 2.2G retired instructions against `f32`'s 7.5G). All seven
+print the same checksum.
 
 [AGENTS.md](AGENTS.md) is the contributor guide — module map, data flow, the
 report UI contract, internal invariants and conventions. Read it before

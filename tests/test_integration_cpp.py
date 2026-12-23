@@ -7,6 +7,9 @@ Verifies that vperf detects the expected hardware signatures:
 * ``membound`` -- dependent-load pointer chasing over 256 MiB:
                   low IPC, massive L1/L2/LLC misses, heavy dTLB (page)
                   misses, page faults from first-touch page mapping.
+* ``matrix``   -- matrix multiply with naive, tiled, strided, serial,
+                  transposed, f32 and f32-gemm kernels; contrasting types,
+                  layouts and hardware costs.
 
 The AMD Zen data-source events (ls_any_fills_from_sys.*) give true L2/LLC
 classification; on CPUs without them those assertions skip gracefully.
@@ -48,7 +51,7 @@ def binaries() -> dict[str, Path]:
     assert r.returncode == 0, f"build failed:\n{r.stderr}"
     bindir = REPO / "examples" / "bin"
     out = {p.name: p for p in bindir.iterdir() if p.is_file()}
-    for required in ("simd_levels_avx", "membound"):
+    for required in ("simd_levels_avx", "membound", "matrix"):
         assert required in out, f"{required} missing after build"
     return out
 
@@ -74,6 +77,75 @@ def simd_m(binaries) -> MetricsReport:
 @pytest.fixture(scope="module")
 def membound_m(binaries) -> MetricsReport:
     return _profile(binaries, [binaries["membound"], str(256 << 20), "0.6"])
+
+
+@pytest.fixture(scope="module")
+def matrix_m(binaries) -> dict[str, MetricsReport]:
+    # Counting only, N=2048: ~3 s naive, ~1.3 s tiled, ~5 s serial (one
+    # thread), ~0.9 s transposed, ~0.6 s f32, ~0.4 s f32-gemm. Slow is
+    # omitted: it takes ~100 s.
+    return {kernel: _profile(binaries, [binaries["matrix"], "2048", "4", kernel])
+            for kernel in ("naive", "tiled", "serial", "transposed", "f32", "f32-gemm")}
+
+
+class TestMatrixKernels:
+    """Memory access order, threading and precision on the same multiplication.
+
+    Measured on an i7-6600U at N=2048: naive IPC 0.36 / LLC miss 35.4%, tiled
+    IPC 0.76 / 1.3%, serial 0.73 / 43.0% on one core, transposed 0.91 / 14.9%,
+    f32 1.20 / 30.1% and f32-gemm 0.58 / 19.6% with 2.2G retired instructions
+    against f32's 7.5G. The slow i-j-k kernel takes 105 s, close to VTune's
+    prebuilt sample. All seven print the same checksum.
+    """
+
+    def test_tiling_raises_ipc_and_cuts_llc_misses(self, matrix_m):
+        naive, tiled = matrix_m["naive"], matrix_m["tiled"]
+        assert naive.ipc and tiled.ipc
+        assert tiled.ipc > naive.ipc * 1.4
+        assert naive.llc_miss_pct and tiled.llc_miss_pct
+        assert tiled.llc_miss_pct < naive.llc_miss_pct * 0.5
+
+    def test_transposing_b_cuts_llc_misses(self, matrix_m):
+        naive, transposed = matrix_m["naive"], matrix_m["transposed"]
+        assert naive.ipc and transposed.ipc
+        assert transposed.ipc > naive.ipc * 1.3
+        assert naive.llc_miss_pct and transposed.llc_miss_pct
+        assert transposed.llc_miss_pct < naive.llc_miss_pct * 0.75
+
+    def test_serial_stays_on_one_core(self, matrix_m):
+        naive, serial = matrix_m["naive"], matrix_m["serial"]
+        assert naive.effective_cpu_util and serial.effective_cpu_util
+        assert serial.effective_cpu_util < 1.5
+        assert naive.effective_cpu_util > serial.effective_cpu_util * 1.5
+
+    def test_f32_raises_ipc_and_cuts_cycles(self, matrix_m):
+        transposed, f32 = matrix_m["transposed"], matrix_m["f32"]
+        assert transposed.ipc and f32.ipc
+        assert f32.ipc > transposed.ipc * 1.15
+        assert transposed.cycles and f32.cycles
+        assert f32.cycles < transposed.cycles * 0.8
+
+    def test_register_gemm_cuts_instructions_and_cycles(self, matrix_m):
+        f32, gemm = matrix_m["f32"], matrix_m["f32-gemm"]
+        assert f32.instructions and gemm.instructions
+        assert gemm.instructions < f32.instructions * 0.6
+        assert f32.cycles and gemm.cycles
+        assert gemm.cycles < f32.cycles * 0.8
+        assert f32.elapsed and gemm.elapsed
+        assert gemm.elapsed < f32.elapsed * 0.9
+
+    def test_all_kernels_agree_at_small_n(self, binaries):
+        # No profiling: just prove all seven kernels do the same multiplication.
+        checksums = {}
+        for kernel in ("naive", "tiled", "slow", "serial", "transposed", "f32", "f32-gemm"):
+            r = subprocess.run([binaries["matrix"], "64", "4", kernel],
+                               capture_output=True, text=True)
+            assert r.returncode == 0
+            fields = dict(field.split("=", 1) for field in r.stdout.split())
+            assert fields["kernel"] == kernel
+            assert fields["threads"] == ("1" if kernel == "serial" else "4")
+            checksums[kernel] = fields["checksum"]
+        assert len(set(checksums.values())) == 1
 
 
 # -------------------------------------------------- SIMD tier ladder
