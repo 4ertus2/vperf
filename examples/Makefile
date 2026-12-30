@@ -17,7 +17,7 @@ ifeq ($(AVX512_OK),yes)
 TARGETS_SIMD += simd_levels_avx512
 endif
 
-TARGETS := $(TARGETS_SIMPLE) $(TARGETS_SIMD) simd_levels_all
+TARGETS := $(TARGETS_SIMPLE) $(TARGETS_SIMD) simd_levels_all gpu_dot gpu_matrix
 
 .PHONY: all clean
 
@@ -55,6 +55,14 @@ $(BINDIR)/simd_levels_avx512: $(SRCDIR)/simd_levels.cpp | $(BINDIR)
 # into the non-AVX512 tiers and the binary dies on CPUs without AVX-512.
 $(BINDIR)/simd_levels_all: $(SRCDIR)/simd_levels_all.cpp | $(BINDIR)
 	$(CXX) $(CXXFLAGS) -pthread -o $@ $<
+
+# GPU dot-product (OpenGL compute via EGL/GBM), dlopen'd - no GPU dev headers/libs.
+$(BINDIR)/gpu_dot: $(SRCDIR)/gpu_dot.cpp | $(BINDIR)
+	$(CXX) $(CXXFLAGS) -o $@ $< -ldl
+
+# GPU matrix multiply (naive/tiled compute shaders), dlopen'd like gpu_dot.
+$(BINDIR)/gpu_matrix: $(SRCDIR)/gpu_matrix.cpp | $(BINDIR)
+	$(CXX) $(CXXFLAGS) -o $@ $< -ldl
 
 clean:
 	rm -rf $(BINDIR)

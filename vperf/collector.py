@@ -83,6 +83,7 @@ class ProfileData:
     freq_timeline: list | None = None
     rss_timeline: list | None = None
     thread_stats: ThreadStatMap | None = None
+    gpu_timeline: list | None = None
 
 
 @dataclass
@@ -498,6 +499,130 @@ def _read_rss(pid: int) -> int | None:
         return None
     return pages * os.sysconf("SC_PAGE_SIZE") if pages > 0 else None
 
+
+
+def _find_amdgpu_device() -> str | None:
+    """Return the sysfs device directory for the first AMD GPU with busy%."""
+    for p in sorted(glob.glob("/sys/class/drm/card*/device/gpu_busy_percent")):
+        dev = os.path.dirname(p)
+        return dev
+    return None
+
+
+def _read_sysfs(path: str) -> str | None:
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def _read_amdgpu_busy(dev: str) -> int | None:
+    raw = _read_sysfs(os.path.join(dev, "gpu_busy_percent"))
+    if raw is None:
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        return None
+
+
+def _read_amdgpu_mem(dev: str) -> tuple[int | None, int | None]:
+    used = _read_sysfs(os.path.join(dev, "mem_info_vram_used"))
+    total = _read_sysfs(os.path.join(dev, "mem_info_vram_total"))
+    try:
+        used_v = int(used) if used is not None else None
+    except ValueError:
+        used_v = None
+    try:
+        total_v = int(total) if total is not None else None
+    except ValueError:
+        total_v = None
+    return used_v, total_v
+
+
+def _read_amdgpu_sclk_mhz(dev: str) -> float | None:
+    raw = _read_sysfs(os.path.join(dev, "pp_dpm_sclk"))
+    if not raw:
+        return None
+    for line in raw.splitlines():
+        if "*" not in line:
+            continue
+        # e.g. "0: 800Mhz *" or "1: 1100Mhz"
+        for token in line.replace("Mhz", " ").replace("MHz", " ").replace("mhz", " ").split():
+            try:
+                return float(token)
+            except ValueError:
+                continue
+    return None
+
+
+def _read_amdgpu_sample(dev: str) -> dict:
+    mem_used, mem_total = _read_amdgpu_mem(dev)
+    return {
+        "busy_pct": _read_amdgpu_busy(dev),
+        "mem_used_bytes": mem_used,
+        "mem_total_bytes": mem_total,
+        "freq_mhz": _read_amdgpu_sclk_mhz(dev),
+    }
+
+
+class _GpuSampler:
+    """Background thread that samples GPU utilization/memory/frequency.
+
+    Prototype backends (device-wide, whole GPU): AMD drm sysfs (amdgpu).
+    NVIDIA (nvidia-smi) can be added behind the same sample shape later.
+    """
+
+    def __init__(self, interval: float = 0.2):
+        self.interval = interval
+        self.samples: list[list] = []
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self.t0: float | None = None
+        self.backend: str | None = None
+        self.device: str | None = None
+        self._dev: str | None = None
+
+    def detect(self) -> bool:
+        dev = _find_amdgpu_device()
+        if dev is None:
+            return False
+        self._dev = dev
+        self.backend = "amdgpu-sysfs"
+        # best-effort device name
+        card = os.path.basename(os.path.dirname(dev))
+        self.device = card
+        return True
+
+    def start(self) -> bool:
+        if self._dev is None and not self.detect():
+            return False
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+        return True
+
+    def stop(self) -> list[list]:
+        self._stop.set()
+        if self._thread:
+            self._thread.join(timeout=2)
+        return self.samples
+
+    def _run(self) -> None:
+        assert self._dev is not None
+        self.t0 = _sample_clock()
+        while not self._stop.is_set():
+            s = _read_amdgpu_sample(self._dev)
+            if any(v is not None for v in s.values()):
+                self.samples.append([
+                    _sample_clock() - self.t0,
+                    s["busy_pct"],
+                    s["mem_used_bytes"],
+                    s["mem_total_bytes"],
+                    s["freq_mhz"],
+                ])
+            self._stop.wait(self.interval)
 
 class _RssSampler:
     """Background thread that samples the target's resident memory over time."""
@@ -995,6 +1120,7 @@ def _collect_combined(
     startup_grace: float = DEFAULT_STARTUP_GRACE,
     mem_time_quantum: int | None = None,
     keep_perf_data: bool = False,
+    use_gpu: bool = True,
 ) -> ProfileData:
     started = time.strftime("%Y-%m-%d %H:%M:%S")
     stat_path = os.path.abspath(os.path.join(outdir, "stat_threads.csv"))
@@ -1069,6 +1195,7 @@ def _collect_combined(
     # inside the try must leave them defined, not unbound
     freq_sampler: _FreqSampler | None = None
     rss_sampler: _RssSampler | None = None
+    gpu_sampler: _GpuSampler | None = None
     active_memory_plan = memory_plan
     active_callgraph = callgraph_mode
     active_interval_ms = interval_ms
@@ -1142,6 +1269,13 @@ def _collect_combined(
                 rss_sampler.start()
             except Exception:
                 rss_sampler = None
+        if use_gpu:
+            try:
+                gpu_sampler = _GpuSampler(interval=0.2)
+                if not gpu_sampler.start():
+                    gpu_sampler = None
+            except Exception:
+                gpu_sampler = None
         if record_process is not None:
             # The clock perf prints its sample timestamps on, read at the moment
             # the recording starts; its exit is stamped the same way below. What
@@ -1235,6 +1369,9 @@ def _collect_combined(
     rss_timeline: list | None = None
     if rss_sampler is not None:
         rss_timeline = rss_sampler.stop()
+    gpu_timeline: list | None = None
+    if gpu_sampler is not None:
+        gpu_timeline = gpu_sampler.stop()
 
     if record_result is not None and not record_result.ok:
         warnings.append(f"perf record failed: {_collector_error(record_result)}")
@@ -1349,6 +1486,9 @@ def _collect_combined(
     if rss_timeline:
         with open(os.path.join(outdir, "rss.json"), "w", encoding="utf-8") as destination:
             json.dump(rss_timeline, destination)
+    if gpu_timeline:
+        with open(os.path.join(outdir, "gpu.json"), "w", encoding="utf-8") as destination:
+            json.dump(gpu_timeline, destination)
 
     target_meta: dict = {
         "cmd": target_cmd,
@@ -1401,6 +1541,11 @@ def _collect_combined(
         "record_exit_t0": record_exit_t0,
         "rss_t0": getattr(rss_sampler, "t0", None),
         "rss_peak": max((rss for _, rss in rss_timeline), default=None) if rss_timeline else None,
+        "gpu_t0": getattr(gpu_sampler, "t0", None),
+        "gpu_backend": getattr(gpu_sampler, "backend", None),
+        "gpu_device": getattr(gpu_sampler, "device", None),
+        "gpu_mem_peak": max((s[2] for s in gpu_timeline if len(s) > 2 and s[2] is not None), default=None) if gpu_timeline else None,
+        "gpu_util_peak": max((s[1] for s in gpu_timeline if len(s) > 1 and s[1] is not None), default=None) if gpu_timeline else None,
         "startup_grace": startup_grace if pid is None else None,
         "perf_version": perf_version(),
         "elapsed_wall": elapsed,
@@ -1418,6 +1563,7 @@ def _collect_combined(
         freq_timeline=freq_timeline,
         rss_timeline=rss_timeline,
         thread_stats=thread_stats,
+        gpu_timeline=gpu_timeline,
     )
 
 
@@ -1441,6 +1587,7 @@ def collect(
     quiet_stdout: bool = False,
     startup_grace: float = DEFAULT_STARTUP_GRACE,
     keep_perf_data: bool = False,
+    use_gpu: bool = True,
 ) -> ProfileData:
     """Profile either a new process (`target_cmd`) or an existing one (`pid`)."""
     if sys.platform == "darwin":
@@ -1493,6 +1640,7 @@ def collect(
             warnings=warnings,
             startup_grace=startup_grace,
             keep_perf_data=keep_perf_data,
+            use_gpu=use_gpu,
         )
 
     # ---- freq sampler (background thread) -----------------------------------
@@ -1503,6 +1651,14 @@ def collect(
             freq_sampler.start()
         except Exception:
             freq_sampler = None
+    gpu_sampler: _GpuSampler | None = None
+    if use_gpu:
+        try:
+            gpu_sampler = _GpuSampler(interval=0.2)
+            if not gpu_sampler.start():
+                gpu_sampler = None
+        except Exception:
+            gpu_sampler = None
 
     # ---- pass 1: perf stat --------------------------------------------------
     stat_data = StatData()
@@ -1731,7 +1887,7 @@ def collect(
     # memory recording at its report
     raw_meta = _retire_raw(outdir, raw_names, keep_perf_data)
 
-    # ---- stop freq sampler and save -----------------------------------------
+    # ---- stop freq/gpu sampler and save ---------------------------------
     freq_timeline: list | None = None
     if freq_sampler is not None:
         freq_sampler.stop()
@@ -1740,6 +1896,13 @@ def collect(
             freq_path = os.path.join(outdir, "freq.json")
             with open(freq_path, "w", encoding="utf-8") as f:
                 json.dump(freq_timeline, f)
+    gpu_timeline: list | None = None
+    if gpu_sampler is not None:
+        gpu_timeline = gpu_sampler.stop()
+        if gpu_timeline:
+            gpu_path = os.path.join(outdir, "gpu.json")
+            with open(gpu_path, "w", encoding="utf-8") as f:
+                json.dump(gpu_timeline, f)
     if rss_timeline:
         rss_path = os.path.join(outdir, "rss.json")
         with open(rss_path, "w", encoding="utf-8") as f:
@@ -1783,6 +1946,11 @@ def collect(
         "record_exit_t0": record_exit_t0,
         "rss_t0": getattr(rss_sampler, "t0", None),
         "rss_peak": max((rss for _, rss in rss_timeline), default=None) if rss_timeline else None,
+        "gpu_t0": getattr(gpu_sampler, "t0", None),
+        "gpu_backend": getattr(gpu_sampler, "backend", None),
+        "gpu_device": getattr(gpu_sampler, "device", None),
+        "gpu_mem_peak": max((s[2] for s in gpu_timeline if len(s) > 2 and s[2] is not None), default=None) if gpu_timeline else None,
+        "gpu_util_peak": max((s[1] for s in gpu_timeline if len(s) > 1 and s[1] is not None), default=None) if gpu_timeline else None,
         "perf_version": perf_version(),
         "elapsed_wall": elapsed,
     }
@@ -1804,6 +1972,7 @@ def collect(
         warnings=warnings,
         freq_timeline=freq_timeline,
         rss_timeline=rss_timeline,
+        gpu_timeline=gpu_timeline,
     )
 
 
@@ -1847,7 +2016,12 @@ def load_profile(
     if os.path.exists(rss_path):
         with open(rss_path, encoding="utf-8") as f:
             rss_timeline = json.load(f)
-    # fixed shape: thread_stats keeps index 6 and the memory timeline follows it,
-    # so `vperf report` reads the same slots whether or not threads were parsed
+    gpu_path = os.path.join(outdir, "gpu.json")
+    gpu_timeline: list | None = None
+    if os.path.exists(gpu_path):
+        with open(gpu_path, encoding="utf-8") as f:
+            gpu_timeline = json.load(f)
+    # fixed shape: thread_stats keeps index 6, memory timeline follows it, then GPU.
+    # `vperf report` reads the same slots whether or not threads were parsed.
     return (meta, stat, script_path, mem_report_path, wait_path, freq_timeline,
-            thread_stats if include_threads else None, rss_timeline)
+            thread_stats if include_threads else None, rss_timeline, gpu_timeline)

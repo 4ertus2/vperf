@@ -102,7 +102,8 @@ def _finish(outdir: str, meta: dict, warnings: list[str], stat_data: StatData,
             wait_path: str | None = None,
             freq_timeline: list | None = None,
             thread_stats=None,
-            rss_timeline: list | None = None) -> None:
+            rss_timeline: list | None = None,
+            gpu_timeline: list | None = None) -> None:
     memory_events = set(meta.get("memory", {}).get("events", []))
     samples, prof, m = _analyze(
         stat_data, elapsed, script_path,
@@ -124,7 +125,8 @@ def _finish(outdir: str, meta: dict, warnings: list[str], stat_data: StatData,
     meta["_thread_metrics"] = _thread_metrics_payload(thread_stats, meta, elapsed)
     with open(report_path, "w", encoding="utf-8") as f:
         f.write(build_html(meta, samples, m, prof, mem, wp,
-                           freq_timeline=freq_timeline, rss_timeline=rss_timeline))
+                           freq_timeline=freq_timeline, rss_timeline=rss_timeline,
+                           gpu_timeline=gpu_timeline))
     print(f"HTML report: {report_path}")
 
 
@@ -171,13 +173,14 @@ def cmd_run(args: argparse.Namespace) -> int:
         mem_time_quantum=args.mem_time_quantum,
         use_wait=not args.no_wait,
         use_rss=not args.no_rss,
+        use_gpu=not getattr(args, 'no_gpu', False),
         inline=not args.no_inline,
         startup_grace=args.startup_grace,
         keep_perf_data=args.keep_perf_data,
     )
     _finish(outdir, pd.meta, pd.warnings, pd.stat, pd.elapsed, pd.script_path,
             pd.mem_report_path, pd.wait_path, pd.freq_timeline, pd.thread_stats,
-            pd.rss_timeline)
+            pd.rss_timeline, getattr(pd, 'gpu_timeline', None))
     exit_code = pd.meta.get("target", {}).get("exit_code")
     return exit_code if isinstance(exit_code, int) and exit_code >= 0 else (
         128 + abs(exit_code) if isinstance(exit_code, int) else 0
@@ -236,7 +239,7 @@ def cmd_attach(args: argparse.Namespace) -> int:
         return 130
     _finish(outdir, pd.meta, pd.warnings, pd.stat, pd.elapsed or args.duration,
             pd.script_path, pd.mem_report_path, pd.wait_path, pd.freq_timeline,
-            pd.thread_stats, pd.rss_timeline)
+            pd.thread_stats, pd.rss_timeline, getattr(pd, 'gpu_timeline', None))
     return 0
 
 
@@ -258,6 +261,7 @@ def _collect_attach(args: argparse.Namespace, outdir: str):
         mem_time_quantum=args.mem_time_quantum,
         use_wait=not args.no_wait,
         use_rss=not args.no_rss,
+        use_gpu=not getattr(args, 'no_gpu', False),
         inline=not args.no_inline,
         startup_grace=args.startup_grace,
         keep_perf_data=args.keep_perf_data,
@@ -273,6 +277,7 @@ def cmd_report(args: argparse.Namespace) -> int:
     freq_timeline = loaded[5] if len(loaded) > 5 else None
     thread_stats = loaded[6] if len(loaded) > 6 else None
     rss_timeline = loaded[7] if len(loaded) > 7 else None
+    gpu_timeline = loaded[8] if len(loaded) > 8 else None
     memory_events = set(meta.get("memory", {}).get("events", []))
     samples, prof, m = _analyze(
         stat_data, meta.get("elapsed_wall"), script_path,
@@ -289,7 +294,8 @@ def cmd_report(args: argparse.Namespace) -> int:
     report_path = os.path.join(args.dir, "report.html")
     with open(report_path, "w", encoding="utf-8") as f:
         f.write(build_html(meta, samples, m, prof, mem, wp,
-                           freq_timeline=freq_timeline, rss_timeline=rss_timeline))
+                           freq_timeline=freq_timeline, rss_timeline=rss_timeline,
+                           gpu_timeline=gpu_timeline))
     print(f"HTML report: {report_path}")
     return 0
 
@@ -426,6 +432,9 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--no-rss", action="store_true",
                         help="skip sampling the target's resident memory, so the "
                              "report has no memory-usage curve and no peak RSS")
+        sp.add_argument("--no-gpu", action="store_true",
+                        help="do not sample GPU utilization/memory/frequency (removes GPU charts from the report; "
+                             "auto-detects AMD sysfs; NVIDIA nvidia-smi can be added later)")
         sp.add_argument("--mem-period", type=int, default=100003,
                         help="AMD IBS sampling period in cycles (default 100003; "
                              "raise it to thin the memory samples when profiling "

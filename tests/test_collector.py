@@ -466,8 +466,8 @@ def test_load_profile_prefers_thread_stats_and_appends_value(tmp_path):
 
     loaded = collector.load_profile(str(tmp_path), include_threads=True)
 
-    # fixed shape: [meta, stat, script, mem, wait, freq, thread_stats, rss]
-    assert len(loaded) == 8
+    # fixed shape: [meta, stat, script, mem, wait, freq, thread_stats, rss, gpu]
+    assert len(loaded) == 9
     assert loaded[1].summary["task-clock"] == 300
     assert loaded[1].summary["cycles"] == 600
     assert loaded[1].summary["instructions"] == 1000
@@ -475,6 +475,7 @@ def test_load_profile_prefers_thread_stats_and_appends_value(tmp_path):
     assert set(loaded[6]) == {101, 202}
     assert loaded[6][101].stat.metrics["insn_per_cycle"] == 0.40
     assert loaded[7] is None  # no rss.json in this profile
+    assert loaded[8] is None  # no gpu.json in this profile
     thread_metrics = _thread_metrics_payload(loaded[6], {"ncpus": 4}, 1.0)
     assert thread_metrics["101"]["metrics"]["ipc"] == 2.0
     assert thread_metrics["101"]["metrics"]["ncpus"] == 1
@@ -1237,6 +1238,7 @@ def test_collect_writes_the_memory_timeline_and_the_peak_it_saw(monkeypatch, tmp
     monkeypatch.setattr(collector, "perf_version", lambda: "perf test")
     monkeypatch.setattr(collector, "_FreqSampler", _FakeSampler)
     monkeypatch.setattr(collector, "_RssSampler", _FakeRssSampler)
+    monkeypatch.setattr(collector, "_GpuSampler", _FakeSampler)
 
     outdir = tmp_path / "rss"
     profile = collector.collect(
@@ -1276,6 +1278,7 @@ def test_no_rss_sampling_leaves_the_profile_without_a_memory_chart(monkeypatch, 
     monkeypatch.setattr(collector, "perf_version", lambda: "perf test")
     monkeypatch.setattr(collector, "_FreqSampler", _FakeSampler)
     monkeypatch.setattr(collector, "_RssSampler", _FakeRssSampler)
+    monkeypatch.setattr(collector, "_GpuSampler", _FakeSampler)
 
     outdir = tmp_path / "norss"
     profile = collector.collect(
@@ -1289,6 +1292,20 @@ def test_no_rss_sampling_leaves_the_profile_without_a_memory_chart(monkeypatch, 
     assert profile.rss_timeline is None
     assert profile.meta["rss_t0"] is None
     assert profile.meta["rss_peak"] is None
+
+
+
+def test_load_profile_reads_gpu_timeline(tmp_path):
+    (tmp_path / "meta.json").write_text(json.dumps({
+        "events": ["task-clock"], "metrics": [], "gpu_t0": 100.0,
+        "gpu_backend": "amdgpu-sysfs", "gpu_device": "card1",
+    }), encoding="utf-8")
+    (tmp_path / "gpu.json").write_text("[[0.0, 10, 1000, 2000, 800.0], [0.5, 50, 1500, 2000, 1100.0]]", encoding="utf-8")
+
+    loaded = collector.load_profile(str(tmp_path))
+
+    assert len(loaded) == 9
+    assert loaded[8] == [[0.0, 10, 1000, 2000, 800.0], [0.5, 50, 1500, 2000, 1100.0]]
 
 
 def test_load_profile_reads_the_memory_timeline_for_vperf_report(tmp_path):
@@ -1387,6 +1404,7 @@ def _wait_collect(monkeypatch, tmp_path, name, *, probe, use_wait, script_lines=
     monkeypatch.setattr(collector, "perf_version", lambda: "perf test")
     monkeypatch.setattr(collector, "_FreqSampler", _FakeSampler)
     monkeypatch.setattr(collector, "_RssSampler", _FakeRssSampler)
+    monkeypatch.setattr(collector, "_GpuSampler", _FakeSampler)
     return collector.collect(
         target_cmd=["app"], pid=None, outdir=str(tmp_path / name),
         freq=399, use_stat=True, use_record=True, use_memory=False,
@@ -1524,6 +1542,7 @@ def _raw_collect(monkeypatch, tmp_path, name, *, keep, use_stat=True, use_memory
     monkeypatch.setattr(collector, "perf_version", lambda: "perf test")
     monkeypatch.setattr(collector, "_FreqSampler", _FakeSampler)
     monkeypatch.setattr(collector, "_RssSampler", _FakeRssSampler)
+    monkeypatch.setattr(collector, "_GpuSampler", _FakeSampler)
 
     outdir = tmp_path / name
     profile = collector.collect(
@@ -1603,6 +1622,7 @@ def test_nothing_reads_the_recording_after_it_has_been_retired(monkeypatch, tmp_
     monkeypatch.setattr(collector, "perf_version", lambda: "perf test")
     monkeypatch.setattr(collector, "_FreqSampler", _FakeSampler)
     monkeypatch.setattr(collector, "_RssSampler", _FakeRssSampler)
+    monkeypatch.setattr(collector, "_GpuSampler", _FakeSampler)
 
     collector.collect(target_cmd=["app"], pid=None, outdir=str(outdir),
                       use_stat=True, use_record=True, use_memory=True,
