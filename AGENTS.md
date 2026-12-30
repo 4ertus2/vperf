@@ -464,6 +464,7 @@ on Intel), dTLB misses > 5M, page faults covering every 4 KiB page.
 make -C examples                                    # -> examples/bin/
 vperf run -- examples/bin/simd_levels_avx 2000000   # IPC ~2.9, L1-resident
 vperf run -- examples/bin/membound 268435456 1.5    # IPC ~0.14, miss storm
+vperf run -- examples/bin/gpu_matrix 2048 tiled 250 # GPU matmul; heavy AMD iGPU load
 vperf run -- examples/bin/matrix 2048 4 tiled       # IPC ~0.74 vs ~0.36 naive
 vperf run -- examples/bin/matrix 2048 4 slow        # strided i-j-k; ~105 s at 2048
 vperf run -- examples/bin/matrix 2048 1 serial      # one thread; ~5.0 s at 2048
