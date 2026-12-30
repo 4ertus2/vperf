@@ -475,6 +475,8 @@ function renderChart(){
  var g=plotGeom(),H=160,pad_l=g.pad_l,pad_b=g.pad_b,pad_t=g.pad_t,pw=g.pw,ph=g.ph,W=g.W;
  host.innerHTML=chartMode==='freq'?freqSvg(g,H,pad_t,ph)
                 :chartMode==='mem'?rssSvg(g,H,pad_t,ph)
+                :chartMode==='gpu'?gpuUtilSvg(g,H,pad_t,ph)
+                :chartMode==='gpu_mem'?gpuMemSvg(g,H,pad_t,ph)
                 :utilSvg(g,H,pad_t,ph);
  updateSelectionChrome();}
 
@@ -765,6 +767,82 @@ function niceAxes(maxv){
  var raw=maxv/4,mag=Math.pow(10,Math.floor(Math.log10(raw))),mults=[1,2,2.5,5,10];
  for(var i=0;i<mults.length;i++){if(raw<=mag*mults[i]) return mag*mults[i];}
  return mag*10;}
+
+function gpuEnvelope(){
+ var out=[],i,g,t;
+ for(i=0;i<GPU.length;i++){
+  g=GPU[i];
+  t=GPU_T0!==null?GPU_T0+g[0]:g[0];
+  out.push([t,g[1],g[2],g[3],g[4]]);
+ }
+ return out;}
+
+function gpuUtilSvg(g,H,pad_t,ph){
+ if(!GPU.length) return rssEmpty(g,H,'GPU utilization was not collected in this profile.');
+ var env=gpuEnvelope(),i,e;
+ var ymax=100;
+ function X(t){return GPU_T0===null?g.pad_l+(t-env[0][0])/Math.max((env[env.length-1][0]-env[0][0]),1e-9)*g.pw:timeToX(t,g);}
+ function Y(v){return pad_t+ph-Math.min(Math.max(v,0)/ymax,1)*ph;}
+ var svg='<svg xmlns="http://www.w3.org/2000/svg" width="'+g.W+'" height="'+H
+   +'" font-family="Verdana,sans-serif" font-size="11">';
+ var step=20;
+ for(var gr=0;gr<=100;gr+=step){
+  var y=Y(gr);
+  svg+='<line x1="'+g.pad_l+'" y1="'+y.toFixed(1)+'" x2="'+(g.W-10)+'" y2="'+y.toFixed(1)
+    +'" stroke="#333" stroke-width="1"/>';
+  svg+='<text x="'+(g.pad_l-6)+'" y="'+(y+4).toFixed(1)+'" text-anchor="end" fill="#999">'+gr+'</text>';
+ }
+ svg+=shadeSvg(g,H,pad_t,ph);
+ var pts='';
+ for(i=0;i<env.length;i++){
+  e=env[i]; if(e[1]===null||e[1]===undefined) continue;
+  if(GPU_T0!==null && (e[0]<T0||e[0]>T0+TSPAN)) continue;
+  pts+=X(e[0]).toFixed(1)+','+Y(e[1]).toFixed(1)+' ';}
+ if(!pts) return rssEmpty(g,H, windowGapMsg(GPU_PLACEMENT||CURVE_PLACEMENT));
+ svg+='<polyline points="'+pts+'" fill="none" stroke="#59d499" stroke-width="1.5"/>';
+ svg+='<text x="'+(g.pad_l-44)+'" y="'+(pad_t+10)+'" fill="#bbb">GPU %</text>';
+ var dev=(GPU_META&&GPU_META.device)?(' ('+GPU_META.device+')'):'';
+ svg+='<text x="'+(g.W-10)+'" y="'+(pad_t+10)+'" text-anchor="end" fill="#bbb" font-size="10">device-wide'+escHtml(dev)+'</text>';
+ if(GPU_T0!==null) svg+=timeLabels(g,H);
+ svg+='</svg>';
+ return svg;}
+
+function gpuMemSvg(g,H,pad_t,ph){
+ if(!GPU.length) return rssEmpty(g,H,'GPU memory was not collected in this profile.');
+ var env=gpuEnvelope(),i,e,peak=GPU_MEM_PEAK||0;
+ for(i=0;i<env.length;i++) if(env[i][2]!==null && env[i][2]>peak) peak=env[i][2];
+ if(peak<=0) return rssEmpty(g,H, windowGapMsg(GPU_PLACEMENT||CURVE_PLACEMENT));
+ var unit=rssUnit(peak),div=unit[0],ymax=peak/div;
+ function X(t){return GPU_T0===null?g.pad_l+(t-env[0][0])/Math.max((env[env.length-1][0]-env[0][0]),1e-9)*g.pw:timeToX(t,g);}
+ function Y(v){return pad_t+ph-Math.min(v/ymax,1)*ph;}
+ var svg='<svg xmlns="http://www.w3.org/2000/svg" width="'+g.W+'" height="'+H
+   +'" font-family="Verdana,sans-serif" font-size="11">';
+ var step=niceAxes(ymax),gr;
+ for(gr=0;gr<=ymax+1e-9;gr+=step){
+  var y=Y(gr);
+  svg+='<line x1="'+g.pad_l+'" y1="'+y.toFixed(1)+'" x2="'+(g.W-10)+'" y2="'+y.toFixed(1)
+    +'" stroke="#333" stroke-width="1"/>';
+  svg+='<text x="'+(g.pad_l-6)+'" y="'+(y+4).toFixed(1)+'" text-anchor="end" fill="#999">'+(gr).toFixed(ymax>=10?1:2)+'</text>';
+ }
+ svg+=shadeSvg(g,H,pad_t,ph);
+ var pts='',n=0;
+ for(i=0;i<env.length;i++){
+  e=env[i]; if(e[2]===null||e[2]===undefined) continue;
+  if(GPU_T0!==null && (e[0]<T0||e[0]>T0+TSPAN)) continue;
+  pts+=X(e[0]).toFixed(1)+','+Y(e[2]/div).toFixed(1)+' '; n++;}
+ if(!n) return rssEmpty(g,H, windowGapMsg(GPU_PLACEMENT||CURVE_PLACEMENT));
+ svg+='<polyline points="'+pts+'" fill="none" stroke="#ffb340" stroke-width="1.5"/>';
+ var py=Y(ymax).toFixed(1);
+ svg+='<line x1="'+g.pad_l+'" y1="'+py+'" x2="'+(g.W-10)+'" y2="'+py
+   +'" stroke="#4a5570" stroke-width="1" stroke-dasharray="4,3"/>';
+ svg+='<text x="'+(g.W-10)+'" y="'+(pad_t+10)+'" text-anchor="end" fill="#bbb" font-size="10">peak '
+   +ymax.toFixed(ymax>=10?1:2)+' '+unit[1]+'</text>';
+ svg+='<text x="'+(g.pad_l-44)+'" y="'+(pad_t+10)+'" fill="#bbb">'+unit[1]+'</text>';
+ var dev=(GPU_META&&GPU_META.device)?(' ('+GPU_META.device+')'):'';
+ svg+='<text x="'+(g.W-10)+'" y="'+(pad_t+22)+'" text-anchor="end" fill="#777" font-size="10">device-wide'+escHtml(dev)+'</text>';
+ if(GPU_T0!==null) svg+=timeLabels(g,H);
+ svg+='</svg>';
+ return svg;}
 
 function setChartMode(mode){
  chartMode=mode;
@@ -2577,7 +2655,8 @@ def build_html(meta: dict, samples: list, m: MetricsReport, prof: StackProfile,
                mem: MemoryProfile | None = None,
                wp: WaitProfile | None = None,
                freq_timeline: list | None = None,
-               rss_timeline: list | None = None) -> str:
+               rss_timeline: list | None = None,
+               gpu_timeline: list | None = None) -> str:
     ncpu = meta.get("ncpus", 1)
     memory_meta = meta.get("memory", {})
     memory_backend = memory_meta.get("backend")
@@ -2623,16 +2702,25 @@ def build_html(meta: dict, samples: list, m: MetricsReport, prof: StackProfile,
     overview_json = json.dumps(_overview_html_map(
         m, ncpu, prof, thread_metrics, groups,
         meta.get("cpu_vendor"))).replace("</", "<\\/")
-
-    # ---- sampler curve origins, memory slice table, band/level names --------
-    # The frequency and memory samplers record offsets from an origin on perf's
-    # own clock, so those origins are what line the three curves up.
-    # _place_curve decides where each origin belongs and says which way it
-    # decided - see its docstring.
-    # rss_peak is the raw high-water mark the sampler saw: a spike shorter than a
-    # bucket is gone from the area, so the chart draws the peak as its own line
-    # and the terminal prints the same number.
+    gpu_json = json.dumps(gpu_timeline or []).replace("</", "<\\/")
+    has_gpu = bool(gpu_timeline)
+    gpu_buttons = ""
+    if has_gpu:
+        gpu_buttons = (
+            "<button class=\"mode-btn\" data-mode=\"gpu\" onclick=\"setChartMode('gpu')\">GPU Utilization</button>\n"
+            "<button class=\"mode-btn\" data-mode=\"gpu_mem\" onclick=\"setChartMode('gpu_mem')\">GPU Memory</button>"
+        )
     bias = _sample_clock_bias(meta, t0, tspan)
+    gpu_kind, gpu_t0 = _place_curve(meta.get("gpu_t0"), t0, tspan,
+                                    gpu_timeline, bias)
+    gpu_t0_json = "null" if gpu_t0 is None else repr(float(gpu_t0))
+    gpu_mem_peak = meta.get("gpu_mem_peak")
+    gpu_mem_peak_json = "0" if gpu_mem_peak is None else repr(int(gpu_mem_peak))
+    gpu_meta_json = json.dumps({
+        "backend": meta.get("gpu_backend"),
+        "device": meta.get("gpu_device"),
+    }).replace("</", "<\\/")
+    gpu_placement_json = repr(gpu_kind)
     freq_kind, freq_t0 = _place_curve(meta.get("freq_t0"), t0, tspan,
                                       freq_timeline, bias)
     rss_kind, rss_t0 = _place_curve(meta.get("rss_t0"), t0, tspan,
@@ -2756,7 +2844,7 @@ def build_html(meta: dict, samples: list, m: MetricsReport, prof: StackProfile,
 <label>Chart</label>
 <button class="mode-btn active" data-mode="util" onclick="setChartMode('util')">CPU Utilization</button>
 <button class="mode-btn" data-mode="mem" onclick="setChartMode('mem')">Memory RSS</button>
-<button class="mode-btn" data-mode="freq" onclick="setChartMode('freq')">Frequency</button>
+<button class="mode-btn" data-mode="freq" onclick="setChartMode('freq')">Frequency</button>{gpu_buttons}
 </div>
 <div class="row">
 <label>Time selection</label>
@@ -2821,6 +2909,7 @@ rows too thin to read, and anything past {MAX_FLAME_DEPTH} rows, fold into the l
 S={samples_json};FREQ={freq_json};FREQ_T0={freq_t0_json};
 RSS={rss_json};RSS_T0={rss_t0_json};RSS_PEAK={rss_peak_json};
 CURVE_PLACEMENT={placement_json};
+GPU={gpu_json};GPU_T0={gpu_t0_json};GPU_MEM_PEAK={gpu_mem_peak_json};GPU_META={gpu_meta_json};GPU_PLACEMENT={gpu_placement_json};
 MEM_BACKEND={mem_backend_json};MEM_ROWS={mem_rows_json};MEM_SYM={mem_sym_json};
 MEM_CHART_TITLES={mem_chart_titles};
 MEM_TLB={mem_tlb_json};

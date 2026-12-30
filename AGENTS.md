@@ -94,7 +94,7 @@ report, cycle, diff, doctor**. Shared by `run` and `attach`:
 | `-o, --outdir` | `.vperf/<mode>_<stamp>` | profile directory |
 | `-f, --freq` | 199 | CPU sampling Hz |
 | `-I, --interval` | off | `perf stat` interval ms; conflicts with `--per-thread` |
-| `--no-stat` / `--no-wait` / `--no-rss` / `--no-inline` | — | skip counting / sched tracepoints / RSS / DWARF inline |
+| `--no-stat` / `--no-wait` / `--no-rss` / `--no-gpu` / `--no-inline` | — | skip counting / sched tracepoints / RSS / GPU / DWARF inline |
 | `--callgraph` | `fp` (`dwarf`\|`fp`\|`none`) | unwinder |
 | `--mem-period` | 100003 | AMD IBS period (cycles) |
 | `--mem-time-quantum` | ~100 slices, 25 ms–1 s | Memory-tab slice width |
@@ -299,8 +299,8 @@ change to both docs.
   a **fixed point** and preserves line terminators — assert the *parse*, never the size.
   `_UNRESOLVED_FRAME_RE` requires 4+ hex digits on purpose: a null frame's bare `0` is left
   alone (`0 [unknown]`).
-- **`load_profile` returns a fixed-shape 8-tuple**: `(meta, stat, script_path,
-  mem_report_path, wait_path, freq_timeline, thread_stats, rss_timeline)`. Index 6 is the
+- **`load_profile` returns a fixed-shape 9-tuple**: `(meta, stat, script_path,
+  mem_report_path, wait_path, freq_timeline, thread_stats, rss_timeline, gpu_timeline)`. Index 6 is the
   thread map slot *even when `None`*; consumers index positionally.
 - **`perf` exits 0 with an empty report when it rejects a `--sort` key.** `_memory_report`
   has a 5-attempt ladder over `_MEMORY_SORT` and treats "rc 0 + empty" as **failure**
