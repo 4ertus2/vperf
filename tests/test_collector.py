@@ -1308,6 +1308,246 @@ def test_load_profile_reads_gpu_timeline(tmp_path):
     assert loaded[8] == [[0.0, 10, 1000, 2000, 800.0], [0.5, 50, 1500, 2000, 1100.0]]
 
 
+def _nvidia_completed(stdout: str = "", returncode: int = 0):
+    return SimpleNamespace(returncode=returncode, stdout=stdout, stderr="")
+
+
+def test_find_nvidia_device_requires_nvidia_smi_on_path(monkeypatch):
+    monkeypatch.setattr(collector.shutil, "which", lambda name: None)
+    monkeypatch.setattr(collector.subprocess, "run",
+                        lambda *a, **k: (_ for _ in ()).throw(AssertionError("spawned without nvidia-smi")))
+    assert collector._find_nvidia_device() is None
+
+
+def test_find_nvidia_device_returns_executable_and_first_gpu_name(monkeypatch):
+    monkeypatch.setattr(collector.shutil, "which", lambda name: "/usr/bin/nvidia-smi")
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append((cmd, kwargs))
+        return _nvidia_completed("NVIDIA GeForce GT 1030\nNVIDIA GeForce RTX 4090\n")
+
+    monkeypatch.setattr(collector.subprocess, "run", fake_run)
+    assert collector._find_nvidia_device() == ("/usr/bin/nvidia-smi", "NVIDIA GeForce GT 1030")
+    cmd, kwargs = calls[0]
+    assert cmd[:3] == ["/usr/bin/nvidia-smi", "-i", "0"]
+    assert kwargs["timeout"] == 5
+
+
+@pytest.mark.parametrize("outcome", ["rc", "empty", "timeout", "oserror"])
+def test_find_nvidia_device_returns_none_when_probe_cannot_read_a_gpu(monkeypatch, outcome):
+    monkeypatch.setattr(collector.shutil, "which", lambda name: "/usr/bin/nvidia-smi")
+
+    def fake_run(cmd, **kwargs):
+        if outcome == "rc":
+            return _nvidia_completed("NVIDIA-SMI has failed\n", returncode=9)
+        if outcome == "empty":
+            return _nvidia_completed("\n")
+        if outcome == "timeout":
+            raise collector.subprocess.TimeoutExpired(cmd, kwargs.get("timeout", 5))
+        raise OSError("exec failed")
+
+    monkeypatch.setattr(collector.subprocess, "run", fake_run)
+    assert collector._find_nvidia_device() is None
+
+
+def test_find_nvidia_device_still_samples_when_name_is_masked(monkeypatch):
+    monkeypatch.setattr(collector.shutil, "which", lambda name: "/usr/bin/nvidia-smi")
+    monkeypatch.setattr(collector.subprocess, "run", lambda *a, **k: _nvidia_completed("[N/A]\n"))
+    assert collector._find_nvidia_device() == ("/usr/bin/nvidia-smi", "nvidia0")
+
+
+def test_read_nvidia_sample_converts_mib_to_bytes(monkeypatch):
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append((cmd, kwargs))
+        return _nvidia_completed("37, 589, 2048, 1227\n")
+
+    monkeypatch.setattr(collector.subprocess, "run", fake_run)
+    s = collector._read_nvidia_sample("/usr/bin/nvidia-smi")
+    assert s == {
+        "busy_pct": 37,
+        "mem_used_bytes": 589 * 1024 * 1024,
+        "mem_total_bytes": 2048 * 1024 * 1024,
+        "freq_mhz": 1227.0,
+    }
+    cmd, kwargs = calls[0]
+    assert cmd[:3] == ["/usr/bin/nvidia-smi", "-i", "0"]
+    assert "--query-gpu=utilization.gpu,memory.used,memory.total,clocks.sm" in cmd
+    assert "--format=csv,noheader,nounits" in cmd
+    assert kwargs["timeout"] == 2
+
+
+@pytest.mark.parametrize("stdout,expected", [
+    ("N/A, N/A, N/A, N/A\n",
+     {"busy_pct": None, "mem_used_bytes": None, "mem_total_bytes": None, "freq_mhz": None}),
+    ("50, N/A, 8192, [N/A]\n",
+     {"busy_pct": 50, "mem_used_bytes": None, "mem_total_bytes": 8192 * 1024 * 1024, "freq_mhz": None}),
+    ("", {"busy_pct": None, "mem_used_bytes": None, "mem_total_bytes": None, "freq_mhz": None}),
+    ("only-three, 1, 2\n",
+     {"busy_pct": None, "mem_used_bytes": 1024 ** 2, "mem_total_bytes": 2 * 1024 ** 2, "freq_mhz": None}),
+])
+def test_read_nvidia_sample_maps_na_and_missing_fields_to_none(monkeypatch, stdout, expected):
+    monkeypatch.setattr(collector.subprocess, "run", lambda *a, **k: _nvidia_completed(stdout))
+    s = collector._read_nvidia_sample("/usr/bin/nvidia-smi")
+    assert s == expected
+
+
+def test_read_nvidia_sample_survives_call_failures(monkeypatch):
+    for exc in (collector.subprocess.TimeoutExpired(cmd="nvidia-smi", timeout=2), OSError("gone")):
+        def raise_it(*a, _exc=exc, **k):
+            raise _exc
+        monkeypatch.setattr(collector.subprocess, "run", raise_it)
+        assert not any(collector._read_nvidia_sample("/usr/bin/nvidia-smi").values())
+    monkeypatch.setattr(collector.subprocess, "run", lambda *a, **k: _nvidia_completed("", returncode=1))
+    assert not any(collector._read_nvidia_sample("/usr/bin/nvidia-smi").values())
+
+
+def test_gpu_sampler_prefers_amdgpu_sysfs(monkeypatch):
+    monkeypatch.setattr(collector, "_find_amdgpu_device", lambda: "/sys/class/drm/card1/device")
+    monkeypatch.setattr(collector, "_find_nvidia_device",
+                        lambda: (_ for _ in ()).throw(AssertionError("probed nvidia despite amdgpu")))
+    s = collector._GpuSampler()
+    assert s.detect() is True
+    assert s.backend == "amdgpu-sysfs"
+    assert s.device == "card1"
+    assert s._dev == "/sys/class/drm/card1/device"
+
+
+def test_gpu_sampler_auto_detects_nvidia_and_records_non_none_ticks(monkeypatch):
+    monkeypatch.setattr(collector, "_find_amdgpu_device", lambda: None)
+    monkeypatch.setattr(collector, "_find_nvidia_device",
+                       lambda: ("/usr/bin/nvidia-smi", "NVIDIA GeForce GT 1030"))
+
+    ticks = iter([
+        {"busy_pct": None, "mem_used_bytes": None, "mem_total_bytes": None, "freq_mhz": None},
+        {"busy_pct": 0, "mem_used_bytes": 0, "mem_total_bytes": 2147483648, "freq_mhz": 210.0},
+        {"busy_pct": 85, "mem_used_bytes": 1024 ** 3, "mem_total_bytes": 2147483648, "freq_mhz": 1710.0},
+    ])
+
+    class _StopAfterThreeWaits:
+        def __init__(self):
+            self._flag = False
+            self.waits = 0
+
+        def is_set(self):
+            return self._flag
+
+        def clear(self):
+            self._flag = False
+
+        def set(self):
+            self._flag = True
+
+        def wait(self, interval):
+            self.waits += 1
+            if self.waits >= 3:
+                self._flag = True
+            return self._flag
+
+    def fake_read(exe):
+        assert exe == "/usr/bin/nvidia-smi"
+        return next(ticks)
+
+    s = collector._GpuSampler(interval=0.01)
+    monkeypatch.setattr(s, "_stop", _StopAfterThreeWaits())
+    monkeypatch.setattr(collector, "_read_nvidia_sample", fake_read)
+
+    assert s.start() is True  # auto-detects even without an explicit detect()
+    s._thread.join(timeout=2)
+    rows = s.stop()
+
+    assert s.backend == "nvidia-smi"
+    assert s.device == "NVIDIA GeForce GT 1030"
+    assert s.t0 is not None
+    # the all-N/A tick is skipped; a genuine 0% busy reading is kept
+    assert len(rows) == 2
+    assert rows[0][1:] == [0, 0, 2147483648, 210.0]
+    assert rows[1][1:] == [85, 1024 ** 3, 2147483648, 1710.0]
+    assert rows[0][0] >= 0.0 and rows[1][0] >= rows[0][0]
+
+
+def test_gpu_sampler_reports_no_gpu_when_neither_backend_answers(monkeypatch):
+    monkeypatch.setattr(collector, "_find_amdgpu_device", lambda: None)
+    monkeypatch.setattr(collector, "_find_nvidia_device", lambda: None)
+    s = collector._GpuSampler()
+    assert s.detect() is False
+    assert s.start() is False
+    assert s.backend is None
+
+
+class _FakeNvidiaGpuSampler:
+    last_instance = None
+
+    def __init__(self, interval=0.2):
+        _FakeNvidiaGpuSampler.last_instance = self
+        self.interval = interval
+        self.t0 = None
+        self.backend = None
+        self.device = None
+        self.series = [
+            [0.0, 10, 500, 2000, 800.0],
+            [0.2, None, None, 2000, None],
+            [0.4, 80, 1500, 2000, 1500.0],
+        ]
+
+    def start(self):
+        self.t0 = 5555.0
+        self.backend = "nvidia-smi"
+        self.device = "NVIDIA GeForce GT 1030"
+        return True
+
+    def stop(self):
+        return list(self.series)
+
+
+def test_collect_writes_nvidia_gpu_artifacts_and_honours_no_gpu(monkeypatch, tmp_path):
+    def fake_run_perf(args, timeout=None, stdout_file=None, defer=False):
+        if args[:1] == ["script"] and stdout_file:
+            Path(stdout_file).write_text("worker 42/42 1.0: 100 cycles:P:\n", encoding="utf-8")
+        return _defer(PerfResult(0, "", ""), defer)
+
+    monkeypatch.setattr(collector, "_probe_capabilities", lambda: (["task-clock"], [], "cycles:P"))
+    monkeypatch.setattr(collector, "probe_ibs", lambda: False)
+    monkeypatch.setattr(collector, "probe_intel_mem", lambda: False)
+    monkeypatch.setattr(collector, "probe_wait", lambda: False)
+    monkeypatch.setattr(collector.subprocess, "Popen", lambda *a, **k: _FakeTarget())
+    monkeypatch.setattr(collector.os, "killpg", lambda pid, sig: None)
+    monkeypatch.setattr(collector, "start_perf", lambda args: _FakeCollector(args))
+    monkeypatch.setattr(collector, "run_perf", fake_run_perf)
+    monkeypatch.setattr(collector, "perf_version", lambda: "perf test")
+    monkeypatch.setattr(collector, "_FreqSampler", _FakeSampler)
+    monkeypatch.setattr(collector, "_RssSampler", _FakeRssSampler)
+    monkeypatch.setattr(collector, "_GpuSampler", _FakeNvidiaGpuSampler)
+
+    outdir = tmp_path / "with-gpu"
+    profile = collector.collect(
+        target_cmd=["app"], pid=None, outdir=str(outdir),
+        freq=399, use_stat=True, use_record=True, use_memory=False,
+        use_wait=False, use_freq=False, use_rss=False, use_gpu=True,
+    )
+
+    assert json.loads((outdir / "gpu.json").read_text(encoding="utf-8")) == _FakeNvidiaGpuSampler.last_instance.series
+    assert profile.gpu_timeline == _FakeNvidiaGpuSampler.last_instance.series
+    assert profile.meta["gpu_t0"] == 5555.0
+    assert profile.meta["gpu_backend"] == "nvidia-smi"
+    assert profile.meta["gpu_device"] == "NVIDIA GeForce GT 1030"
+    assert profile.meta["gpu_mem_peak"] == 1500
+    assert profile.meta["gpu_util_peak"] == 80
+
+    offdir = tmp_path / "no-gpu"
+    off = collector.collect(
+        target_cmd=["app"], pid=None, outdir=str(offdir),
+        freq=399, use_stat=True, use_record=True, use_memory=False,
+        use_wait=False, use_freq=False, use_rss=False, use_gpu=False,
+    )
+    assert not (offdir / "gpu.json").exists()
+    assert off.gpu_timeline is None
+    assert off.meta["gpu_backend"] is None
+    assert off.meta["gpu_device"] is None
+
+
 def test_load_profile_reads_the_memory_timeline_for_vperf_report(tmp_path):
     """`vperf report` replays the artifacts, so the memory curve has to come
     back out of the profile directory like the frequency one does."""

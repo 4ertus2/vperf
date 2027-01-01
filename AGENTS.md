@@ -130,7 +130,7 @@ report, cycle, diff, doctor**. Shared by `run` and `attach`:
 | `script.txt` | `perf script -i perf.data [--no-inline]`, compacted in place | post-target |
 | `wait.txt` | `_wait_artifact` splits `sched:*` out of `script.txt`, deletes if empty | after `script.txt` |
 | `mem_report.txt` | `perf mem report … --field-separator=\t --show-total-period [--sort …] [--time-quantum Nms]`, compacted | post-target, concurrent with `perf script` |
-| `freq.json`, `rss.json` | `_FreqSampler` / `_RssSampler` | after samplers stop |
+| `freq.json`, `rss.json`, `gpu.json` | `_FreqSampler` / `_RssSampler` / `_GpuSampler` (non-empty timelines only) | after samplers stop |
 | `meta.json` | `_write_meta` — **last** of collection | end |
 | `report.html` | `build_html` via `cli._finish` / `cmd_report` | report |
 
@@ -161,7 +161,8 @@ report, cycle, diff, doctor**. Shared by `run` and `attach`:
    its child is joined.
 9. **Raw recordings retired** — `_retire_raw` (`collector.py:931`); `meta.perf_data = {kept,
    bytes}` (`bytes` `None` if nothing was recorded).
-10. `freq.json`, `rss.json`, `meta.json`; `ProfileData` returns to `cli._finish`.
+10. `freq.json`, `rss.json`, `gpu.json` (each when its timeline is non-empty), `meta.json`;
+    `ProfileData` returns to `cli._finish`.
 
 ### Report pipeline (`cli._analyze` → `cli._finish`)
 
@@ -174,9 +175,10 @@ when perf gave no stat intervals → `_load_mem_profile` / `_load_wait_profile` 
 `meta.json` carries `version, mode, target{…}, host, cpu_vendor, kernel, ncpus, freq,
 interval_ms, events[], metrics[], precise_event, callgraph, inline, thread_stats{…},
 memory{…}, wait{enabled,reason,detail}, perf_data{kept,bytes}, freq_t0, rss_t0, rss_peak,
+gpu_t0, gpu_backend, gpu_device, gpu_mem_peak, gpu_util_peak,
 record_launch_t0, record_exit_t0, startup_grace, perf_version, elapsed_wall`. macOS adds
 `backend`, `callgraph: "sample"`, `cpu_vendor: "Apple"`, `interval_ms: 50`, and no
-`perf_data` — read that with `.get()`. `perf_data` is not an input: `load_profile` reads
+`perf_data` or `gpu_*` — read that with `.get()`. `perf_data` is not an input: `load_profile` reads
 only text and JSON, so `report`/`diff` regenerate byte-identically without the recordings.
 
 `wait.reason` explains empty wait columns: `disabled` (`--no-wait`), `unavailable` (probe
@@ -204,8 +206,8 @@ first hotspots table and first call tree are pre-rendered. `WAIT` is per-thread,
 from `T0`**, `null` when scheduler records do not overlap the sample window.
 
 **Cannot follow the selection:** Overview metrics (`perf stat --per-thread` counts once; perf
-refuses `-I` with it), the frequency chart, the RSS curve. Curves are placed by
-`freq_t0`/`rss_t0`, *measured*: `_sample_clock_bias` compares the last sample with the
+refuses `-I` with it), the frequency chart, the RSS and GPU curves. Curves are placed by
+`freq_t0`/`rss_t0`/`gpu_t0`, *measured*: `_sample_clock_bias` compares the last sample with the
 recording's exit, refuses the correction when samples claim a longer span, and adds the offset
 — uncorrected the charts draw *empty*. `_place_curve` keeps whichever placement lands more
 readings on the window; when the offset loses, the first reading belongs at the first sample.
@@ -238,6 +240,13 @@ Behaviour, not tutorial — the README does not teach the UI.
   selector** — a process is one address space (per-thread `statm` and `RssAnon`/`RssFile`
   report the total: 312.4 MiB from all four threads of a 4-thread process with 300 MiB on one).
   The Memory tab follows the scope. `--no-rss` removes curve and peak row.
+- **GPU utilization and GPU memory.** Device-wide on the first GPU (never follows the thread
+  selector), sampled every 200 ms: AMD drm sysfs (`gpu_busy_percent`, `mem_info_vram_*`,
+  `pp_dpm_sclk`) preferred, else NVIDIA `nvidia-smi -i 0 --query-gpu=utilization.gpu,
+  memory.used,memory.total,clocks.sm` (MiB → bytes; ~25 ms per call on a GT 1030). Rows are
+  `[t, busy_pct, mem_used_bytes, mem_total_bytes, freq_mhz]` with `None` for `N/A`/unreadable
+  fields (never 0) and an all-`None` tick skipped. Backend and card name / GPU model go in
+  `gpu_backend` (`amdgpu-sysfs` | `nvidia-smi`) and `gpu_device`; `--no-gpu` removes both buttons.
 - **Grouping by name.** One entry per thread name (`ThreadPool ×54` → one line) covering *every*
   thread of that name. Hotspots, utilization and the flame graph merge members' samples (a
   16-thread pipeline reads as up to 16 cores). Overview counters are **summed before anything

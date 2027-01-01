@@ -47,8 +47,9 @@ script. See [Development](#development).
   DRAM) with latency bands, the top symbols, and a timeline over the run.
 - **Wait / off-CPU** — per thread, On-CPU seconds next to Sleep, Blocked/IO and
   Runnable seconds, with a "where the time went" bar.
-- **Timelines** — CPU utilization, resident memory (with the run's peak) and
-  frequency, across the whole run. The memory and frequency curves are placed on
+- **Timelines** — CPU utilization, resident memory (with the run's peak),
+  frequency, and GPU utilization and GPU memory (when an AMD or NVIDIA GPU is
+  detected), across the whole run. The memory and frequency curves are placed on
   the sample timeline by a clock origin each sampler records, and that clock is
   not one userspace is guaranteed to be reading: inside a Linux time namespace
   `CLOCK_MONOTONIC` is shifted by the namespace's offset, and perf's own clock can
@@ -92,7 +93,7 @@ noise. Everything else is collected and reported identically on both.
 | `--startup-grace SEC` (0.15) | the target spawns its thread pool during startup — per-thread counters only see the threads alive when counting attaches |
 | `--mem-period N` (100003) | a long multi-threaded run produces millions of AMD IBS samples; raise the period to thin them |
 | `--no-inline` | a huge C++ binary spends most of the run expanding DWARF inlines (measured: a 4.9 GB ClickHouse debug build, ~80 s per `perf` call with inlines, ~2 s without) |
-| `--no-stat` / `--no-wait` / `--no-rss` / `--no-gpu` | skip a pass you don't need — each one removes its panel from the report |
+| `--no-stat` / `--no-wait` / `--no-rss` / `--no-gpu` | skip a pass you don't need — each one removes its panel from the report (`--no-gpu` skips GPU curves otherwise auto-detected via AMD drm sysfs or NVIDIA `nvidia-smi`) |
 | `--mem-time-quantum MS` | finer or coarser Memory-tab slices (default ~100 over the run, clamped 25 ms–1 s) |
 | `--keep-perf-data` | you want the raw `perf.data` left in the profile directory — it is removed by default once the dumps have been taken from it, and it is ~100 MB per second of a wide target |
 

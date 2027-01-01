@@ -7,6 +7,7 @@ import json
 import os
 import platform
 import re
+import shutil
 import signal
 import socket
 import subprocess
@@ -567,11 +568,89 @@ def _read_amdgpu_sample(dev: str) -> dict:
     }
 
 
+_NVIDIA_SMI_QUERY = "utilization.gpu,memory.used,memory.total,clocks.sm"
+_MIB_BYTES = 1024 * 1024
+
+
+def _find_nvidia_device() -> tuple[str, str] | None:
+    """Return (nvidia-smi path, GPU 0 name) if nvidia-smi can talk to a GPU.
+
+    Uses a 5 s timeout for the one probe: a GPU in runtime D3 sleep can take
+    seconds to wake on the first query, whereas warm queries are milliseconds.
+    """
+    exe = shutil.which("nvidia-smi")
+    if not exe:
+        return None
+    try:
+        r = subprocess.run(
+            [exe, "-i", "0", "--query-gpu=name", "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if r.returncode != 0:
+        return None
+    names = [line.strip() for line in (r.stdout or "").splitlines() if line.strip()]
+    if not names:
+        return None
+    name = names[0]
+    if name.strip("[]").upper() in {"N/A", "NA"}:
+        # some virtualised drivers mask the product name; still worth sampling
+        name = "nvidia0"
+    return exe, name
+
+
+def _read_nvidia_sample(exe: str) -> dict:
+    """Return GPU 0 busy%, VRAM bytes and SM MHz in the common sample shape.
+
+    One shot per tick rather than `nvidia-smi -lms`: measured ~25 ms per call on
+    a GeForce GT 1030 (driver 580.196.07), well inside the 200 ms tick, and one
+    shot leaves no piped child buffered or orphaned on stop().  `nounits` prints
+    memory in MiB, converted here to bytes to match the amdgpu sysfs fields.
+    """
+    empty = {"busy_pct": None, "mem_used_bytes": None, "mem_total_bytes": None, "freq_mhz": None}
+    try:
+        r = subprocess.run(
+            [exe, "-i", "0", f"--query-gpu={_NVIDIA_SMI_QUERY}",
+             "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=2,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return empty
+    if r.returncode != 0:
+        return empty
+    lines = (r.stdout or "").strip().splitlines()
+    if not lines:
+        return empty
+    parts = [p.strip() for p in lines[0].split(",")]
+
+    def _num(idx: int) -> float | None:
+        # N/A and [N/A] fail float() and become None, never a guessed 0
+        if idx >= len(parts):
+            return None
+        try:
+            return float(parts[idx])
+        except ValueError:
+            return None
+
+    busy = _num(0)
+    used_mib = _num(1)
+    total_mib = _num(2)
+    freq = _num(3)
+    return {
+        "busy_pct": int(busy) if busy is not None else None,
+        "mem_used_bytes": int(used_mib * _MIB_BYTES) if used_mib is not None else None,
+        "mem_total_bytes": int(total_mib * _MIB_BYTES) if total_mib is not None else None,
+        "freq_mhz": freq,
+    }
+
+
 class _GpuSampler:
     """Background thread that samples GPU utilization/memory/frequency.
 
-    Prototype backends (device-wide, whole GPU): AMD drm sysfs (amdgpu).
-    NVIDIA (nvidia-smi) can be added behind the same sample shape later.
+    Device-wide (whole GPU, first device): AMD drm sysfs (amdgpu) preferred,
+    falling back to NVIDIA nvidia-smi.  Both emit the same row shape:
+    [t, busy_pct, mem_used_bytes, mem_total_bytes, freq_mhz].
     """
 
     def __init__(self, interval: float = 0.2):
@@ -583,20 +662,29 @@ class _GpuSampler:
         self.backend: str | None = None
         self.device: str | None = None
         self._dev: str | None = None
+        self._exe: str | None = None
+        self._detected = False
 
     def detect(self) -> bool:
         dev = _find_amdgpu_device()
-        if dev is None:
+        if dev is not None:
+            self._dev = dev
+            self.backend = "amdgpu-sysfs"
+            # best-effort device name
+            card = os.path.basename(os.path.dirname(dev))
+            self.device = card
+            self._detected = True
+            return True
+        nv = _find_nvidia_device()
+        if nv is None:
             return False
-        self._dev = dev
-        self.backend = "amdgpu-sysfs"
-        # best-effort device name
-        card = os.path.basename(os.path.dirname(dev))
-        self.device = card
+        self._exe, self.device = nv
+        self.backend = "nvidia-smi"
+        self._detected = True
         return True
 
     def start(self) -> bool:
-        if self._dev is None and not self.detect():
+        if not self._detected and not self.detect():
             return False
         self._stop.clear()
         self._thread = threading.Thread(target=self._run, daemon=True)
@@ -610,10 +698,14 @@ class _GpuSampler:
         return self.samples
 
     def _run(self) -> None:
-        assert self._dev is not None
         self.t0 = _sample_clock()
         while not self._stop.is_set():
-            s = _read_amdgpu_sample(self._dev)
+            if self.backend == "amdgpu-sysfs" and self._dev is not None:
+                s = _read_amdgpu_sample(self._dev)
+            elif self.backend == "nvidia-smi" and self._exe is not None:
+                s = _read_nvidia_sample(self._exe)
+            else:
+                return
             if any(v is not None for v in s.values()):
                 self.samples.append([
                     _sample_clock() - self.t0,

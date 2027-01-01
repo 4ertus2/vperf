@@ -434,7 +434,7 @@ def build_parser() -> argparse.ArgumentParser:
                              "report has no memory-usage curve and no peak RSS")
         sp.add_argument("--no-gpu", action="store_true",
                         help="do not sample GPU utilization/memory/frequency (removes GPU charts from the report; "
-                             "auto-detects AMD sysfs; NVIDIA nvidia-smi can be added later)")
+                             "auto-detects AMD sysfs or NVIDIA nvidia-smi)")
         sp.add_argument("--mem-period", type=int, default=100003,
                         help="AMD IBS sampling period in cycles (default 100003; "
                              "raise it to thin the memory samples when profiling "
