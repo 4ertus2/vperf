@@ -1766,3 +1766,42 @@ def test_a_profile_directory_predating_the_reason_keeps_the_old_wording():
 
     assert "Wait columns are n/a: scheduler tracepoints were not collected" in page
     assert "vperf doctor" in page
+
+
+def test_build_html_embeds_nvidia_gpu_timeline_and_mode_buttons():
+    gpu_timeline = [
+        [0.0, 10, 512 * 1024 ** 2, 2048 * 1024 ** 2, 607.0],
+        [0.5, 75, 1024 * 1024 ** 2, 2048 * 1024 ** 2, 1710.0],
+    ]
+    meta = {
+        "target": {"cmd": ["gpu_app"]}, "mode": "run", "ncpus": 4,
+        "gpu_backend": "nvidia-smi", "gpu_device": "NVIDIA GeForce GT 1030",
+        "gpu_t0": 100.0, "gpu_mem_peak": 1024 * 1024 ** 2,
+    }
+    html = build_html(meta, [], MetricsReport(), build_profile([]),
+                      gpu_timeline=gpu_timeline)
+
+    assert 'data-mode="gpu"' in html and 'data-mode="gpu_mem"' in html
+    m = re.search(r"GPU=(\[.*?\]);GPU_T0=", html)
+    assert m and json.loads(m.group(1)) == gpu_timeline
+    m = re.search(r"GPU_META=(\{.*?\});GPU_PLACEMENT=", html)
+    assert m
+    assert json.loads(m.group(1)) == {
+        "backend": "nvidia-smi", "device": "NVIDIA GeForce GT 1030",
+    }
+    assert "function gpuUtilSvg(" in _JS and "function gpuMemSvg(" in _JS
+
+    # device strings go into a <script> block, so a literal </script> must be escaped
+    hostile = "GPU </script><script>alert(1)</script>"
+    html_esc = build_html({**meta, "gpu_device": hostile},
+                          [], MetricsReport(), build_profile([]),
+                          gpu_timeline=gpu_timeline)
+    m_esc = re.search(r"GPU_META=(\{.*?\});GPU_PLACEMENT=", html_esc)
+    assert m_esc and "</script>" not in m_esc.group(0)
+    assert json.loads(m_esc.group(1))["device"] == hostile
+
+    # no timeline -> no GPU buttons
+    html_none = build_html({"target": {"cmd": ["app"]}, "mode": "run"}, [],
+                           MetricsReport(), build_profile([]))
+    assert 'data-mode="gpu"' not in html_none
+    assert 'data-mode="gpu_mem"' not in html_none
