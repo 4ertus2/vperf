@@ -176,7 +176,9 @@ class TestVendorDetection:
         (VENDOR_INTEL, 15.0),
         (VENDOR_AMD, 13.0),
         ("unknown", 15.0),
-        (None, 15.0),
+        # None means "this host", so the default penalty follows the CPU being
+        # tested on (13 cyc on AMD Zen, 15 cyc elsewhere).
+        (None, 13.0 if cpu_vendor() == VENDOR_AMD else 15.0),
     ])
     def test_branch_penalty_table(self, vendor, expected):
         assert branch_mispredict_penalty(vendor) == expected

@@ -1766,3 +1766,67 @@ def test_a_profile_directory_predating_the_reason_keeps_the_old_wording():
 
     assert "Wait columns are n/a: scheduler tracepoints were not collected" in page
     assert "vperf doctor" in page
+
+
+class TestGpuMemoryAndSensorCharts:
+    """The header chart gains GTT on the GPU Memory mode and Temperature/Power
+    modes for CPU and GPU sensors, all sharing the time axis and selection."""
+
+    def test_gpu_memory_does_not_drown_gtt_or_lose_the_vram_peak(self):
+        body = _JS.split("function gpuMemSvg(")[1].split("\nfunction ")[0]
+        assert "GPU_GTT_PEAK" in body
+        assert "orange=VRAM blue=GTT(system RAM)" in body
+        assert "stroke=\"#ffb340\"" in body
+        assert "stroke=\"#8fd3ff\"" in body
+        assert "VRAM peak " in body
+        assert "GTT peak " in body
+
+        gpu = [[0.0, 60, 100 << 20, 512 << 20, 2200.0, 700 << 20, 43000, 15_000_000],
+               [1.0, 80, 200 << 20, 512 << 20, 2400.0, 900 << 20, 48000, 22_000_000]]
+        html = build_html({"target": {"cmd": ["app"]}, "mode": "run", "ncpus": 4,
+                           "gpu_t0": 100.0, "gpu_device": "card1",
+                           "gpu_mem_peak": 200 << 20, "gpu_gtt_peak": 900 << 20},
+                          [], MetricsReport(), build_profile([]), gpu_timeline=gpu)
+        assert "GPU_GTT_PEAK=943718400;" in html
+        assert "GPU=[[0.0, 60, 104857600, 536870912, 2200.0, 734003200, 43000, 15000000]" in html
+
+    def test_temperature_and_power_modes_dispatch_and_label_both_sources(self):
+        assert ":chartMode==='temp'?tempSvg(" in _JS
+        assert ":chartMode==='power'?powerSvg(" in _JS
+        temp = _JS.split("function tempSvg(")[1].split("\nfunction ")[0]
+        power = _JS.split("function powerSvg(")[1].split("\nfunction ")[0]
+        assert ">°C</text>" in temp
+        assert "red=GPU" in temp and "blue=CPU" in temp
+        assert ">W</text>" in power
+        assert "purple=GPU" in power and "orange=CPU" in power
+        assert "e[7]/1000000" in power  # microwatts to watts
+        assert "e[1]/1000" in temp      # millidegrees C to C
+
+        gpu = [[0.0, 60, 100, 200, 2200.0, 300, 43000, 15_000_000],
+               [1.0, 80, 120, 200, 2400.0, 320, 48000, 22_000_000]]
+        cpu_sens = [[0.0, 45000, 35.0], [1.0, 50000, 55.0]]
+        html = build_html({"target": {"cmd": ["app"]}, "mode": "run", "ncpus": 4,
+                           "gpu_t0": 100.0, "cpu_sensor_t0": 100.0,
+                           "cpu_temp_source": "k10temp", "cpu_power_source": "package-0"},
+                          [], MetricsReport(), build_profile([]),
+                          gpu_timeline=gpu, cpu_sensor_timeline=cpu_sens)
+        for needle in ('data-mode="temp"', 'data-mode="power"',
+                       "CPU_SENS=", "CPU_SENS_T0=100.0;",
+                       "CPU_TEMP_SRC=\"k10temp\"", "CPU_POWER_SRC=\"package-0\""):
+            assert needle in html
+
+    def test_a_legacy_gpu_profile_or_cpu_only_sensor_does_not_offer_empty_modes(self):
+        legacy_gpu = [[0.0, 60, 100, 200, 2200.0]]
+        html = build_html({"target": {"cmd": ["app"]}, "mode": "run"}, [],
+                          MetricsReport(), build_profile([]), gpu_timeline=legacy_gpu)
+        assert 'data-mode="gpu"' in html
+        assert 'data-mode="temp"' not in html
+        assert 'data-mode="power"' not in html
+
+        # a CPU with a temperature sensor but unreadable RAPL (this laptop):
+        # temperature has a curve, power has nothing to draw
+        html = build_html({"target": {"cmd": ["app"]}, "mode": "run"}, [],
+                          MetricsReport(), build_profile([]),
+                          cpu_sensor_timeline=[[0.0, 45000, None], [1.0, 47000, None]])
+        assert 'data-mode="temp"' in html
+        assert 'data-mode="power"' not in html

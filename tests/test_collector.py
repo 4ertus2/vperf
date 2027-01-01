@@ -466,8 +466,8 @@ def test_load_profile_prefers_thread_stats_and_appends_value(tmp_path):
 
     loaded = collector.load_profile(str(tmp_path), include_threads=True)
 
-    # fixed shape: [meta, stat, script, mem, wait, freq, thread_stats, rss, gpu]
-    assert len(loaded) == 9
+    # fixed shape: [meta, stat, script, mem, wait, freq, thread_stats, rss, gpu, cpu_sensors]
+    assert len(loaded) == 10
     assert loaded[1].summary["task-clock"] == 300
     assert loaded[1].summary["cycles"] == 600
     assert loaded[1].summary["instructions"] == 1000
@@ -476,6 +476,7 @@ def test_load_profile_prefers_thread_stats_and_appends_value(tmp_path):
     assert loaded[6][101].stat.metrics["insn_per_cycle"] == 0.40
     assert loaded[7] is None  # no rss.json in this profile
     assert loaded[8] is None  # no gpu.json in this profile
+    assert loaded[9] is None  # no cpu_sensors.json in this profile
     thread_metrics = _thread_metrics_payload(loaded[6], {"ncpus": 4}, 1.0)
     assert thread_metrics["101"]["metrics"]["ipc"] == 2.0
     assert thread_metrics["101"]["metrics"]["ncpus"] == 1
@@ -1304,8 +1305,126 @@ def test_load_profile_reads_gpu_timeline(tmp_path):
 
     loaded = collector.load_profile(str(tmp_path))
 
-    assert len(loaded) == 9
+    assert len(loaded) == 10
     assert loaded[8] == [[0.0, 10, 1000, 2000, 800.0], [0.5, 50, 1500, 2000, 1100.0]]
+    assert loaded[9] is None
+
+
+def test_load_profile_reads_cpu_sensor_timeline(tmp_path):
+    (tmp_path / "meta.json").write_text(json.dumps({
+        "events": ["task-clock"], "metrics": [], "cpu_sensor_t0": 10.0,
+        "cpu_temp_source": "k10temp", "cpu_power_source": None,
+    }), encoding="utf-8")
+    (tmp_path / "cpu_sensors.json").write_text("[[0.0, 45000, null], [0.5, 47000, null]]", encoding="utf-8")
+
+    loaded = collector.load_profile(str(tmp_path))
+
+    assert len(loaded) == 10
+    assert loaded[8] is None
+    assert loaded[9] == [[0.0, 45000, None], [0.5, 47000, None]]
+
+
+def test_amdgpu_sample_reads_gtt_temp_and_power(tmp_path):
+    """The 8-field GPU row carries GTT alongside VRAM, plus hwmon sensors."""
+    dev = tmp_path / "device"
+    hwmon = dev / "hwmon" / "hwmon0"
+    hwmon.mkdir(parents=True)
+    (dev / "gpu_busy_percent").write_text("72\n", encoding="utf-8")
+    (dev / "mem_info_vram_used").write_text("1000\n", encoding="utf-8")
+    (dev / "mem_info_vram_total").write_text("2000\n", encoding="utf-8")
+    (dev / "mem_info_gtt_used").write_text("3000\n", encoding="utf-8")
+    (dev / "pp_dpm_sclk").write_text("0: 800Mhz\n1: 2200Mhz *\n", encoding="utf-8")
+    (hwmon / "temp1_input").write_text("43000\n", encoding="utf-8")
+    (hwmon / "power1_average").write_text("12500000\n", encoding="utf-8")
+
+    assert collector._read_amdgpu_sample(str(dev), str(hwmon)) == {
+        "busy_pct": 72,
+        "mem_used_bytes": 1000,
+        "mem_total_bytes": 2000,
+        "freq_mhz": 2200.0,
+        "gtt_used_bytes": 3000,
+        "temp_mc": 43000,
+        "power_uw": 12500000,
+    }
+    # hwmon is optional: older kernels or another driver may expose only sysfs
+    assert collector._read_amdgpu_sample(str(dev))["power_uw"] is None
+
+
+def test_gpu_sampler_emits_the_eight_field_row(monkeypatch, tmp_path):
+    dev = tmp_path / "card1" / "device"
+    hwmon = dev / "hwmon" / "hwmon0"
+    hwmon.mkdir(parents=True)
+    for name, value in (("gpu_busy_percent", "60"), ("mem_info_vram_used", "500"),
+                        ("mem_info_vram_total", "1000"), ("mem_info_gtt_used", "700"),
+                        ("pp_dpm_sclk", "0: 1100Mhz *\n")):
+        (dev / name).write_text(value, encoding="utf-8")
+    (hwmon / "temp1_input").write_text("38000\n", encoding="utf-8")
+    (hwmon / "power1_input").write_text("9000000\n", encoding="utf-8")
+    monkeypatch.setattr(collector, "_find_amdgpu_device", lambda: str(dev))
+    clocks = iter([10.0, 10.25, 10.5])
+    monkeypatch.setattr(collector, "_sample_clock", lambda: next(clocks))
+
+    sampler = collector._GpuSampler(interval=0.0)
+    assert sampler.detect()
+    assert sampler.device == "card1"
+    calls = [0]
+
+    def wait(_t):
+        calls[0] += 1
+        if calls[0] >= 2:
+            sampler._stop.set()
+
+    sampler._stop.wait = wait
+    sampler._run()
+
+    assert sampler.samples == [
+        [0.25, 60, 500, 1000, 1100.0, 700, 38000, 9000000],
+        [0.5, 60, 500, 1000, 1100.0, 700, 38000, 9000000],
+    ]
+
+
+def test_cpu_sensor_sampler_derives_power_from_rapl_deltas(monkeypatch):
+    readings = iter([
+        {"temp_mc": 40000, "energy_uj": 10_000_000},
+        {"temp_mc": 42000, "energy_uj": 30_000_000},
+        {"temp_mc": 44000, "energy_uj": 45_000_000},
+        {"temp_mc": 46000, "energy_uj": 5_000_000},  # counter wrapped
+    ])
+    clocks = iter([0.0, 0.0, 2.0, 4.0, 6.0])
+    monkeypatch.setattr(collector, "_read_cpu_sample", lambda *_a: next(readings))
+    monkeypatch.setattr(collector, "_sample_clock", lambda: next(clocks))
+
+    sampler = collector._CpuSensorSampler(interval=0.0)
+    sampler.temp_path = "/sys/class/hwmon/hwmon0/temp1_input"
+    sampler.energy_path = "/sys/class/powercap/intel-rapl:0/energy_uj"
+    sampler.energy_max = 50_000_000.0
+    calls = [0]
+
+    def wait(_t):
+        calls[0] += 1
+        if calls[0] >= 4:
+            sampler._stop.set()
+
+    sampler._stop.wait = wait
+    sampler._run()
+
+    assert sampler.samples == [
+        [0.0, 40000, None],
+        [2.0, 42000, 10.0],
+        [4.0, 44000, 7.5],
+        [6.0, 46000, 5.0],
+    ]
+
+
+def test_cpu_sensor_detection_is_best_effort(monkeypatch):
+    monkeypatch.setattr(collector, "_find_cpu_temp_path", lambda: None)
+    monkeypatch.setattr(collector, "_find_rapl_energy_path", lambda: (None, None))
+
+    sampler = collector._CpuSensorSampler()
+
+    assert not sampler.detect()
+    assert not sampler.start()
+    assert sampler.stop() == []
 
 
 def test_load_profile_reads_the_memory_timeline_for_vperf_report(tmp_path):

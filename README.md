@@ -63,6 +63,13 @@ script. See [Development](#development).
   with no reading is left blank and labelled, never continued, since a held value
   is a measurement nobody took. Left uncorrected both curves draw *empty* while
   their data sits in the file, which is invisible rather than wrong-looking.
+- **GPU and sensors** — on Linux AMD GPUs (drm sysfs), device-wide GPU
+  utilization, GPU Memory (VRAM and GTT/system RAM, with separate peaks),
+  active clock, temperature and package power, plus CPU package temperature and
+  RAPL power where readable. These are extra chart modes on the timeline; they
+  are device/package-wide and do not follow the thread selector. A missing
+  sensor simply omits its mode — on many laptops RAPL `energy_uj` is root-only,
+  so CPU power has no line. `--no-gpu` skips the GPU sampling.
 - **Scoping** — a thread selector (with an optional group-by-name mode) and a
   time selection on the chart narrow every view that has the data for it.
 

@@ -131,6 +131,8 @@ report, cycle, diff, doctor**. Shared by `run` and `attach`:
 | `wait.txt` | `_wait_artifact` splits `sched:*` out of `script.txt`, deletes if empty | after `script.txt` |
 | `mem_report.txt` | `perf mem report … --field-separator=\t --show-total-period [--sort …] [--time-quantum Nms]`, compacted | post-target, concurrent with `perf script` |
 | `freq.json`, `rss.json` | `_FreqSampler` / `_RssSampler` | after samplers stop |
+| `gpu.json` | `_GpuSampler` (AMD drm sysfs, 8-field rows) | after samplers stop |
+| `cpu_sensors.json` | `_CpuSensorSampler` (hwmon temp, best-effort RAPL power) | after samplers stop |
 | `meta.json` | `_write_meta` — **last** of collection | end |
 | `report.html` | `build_html` via `cli._finish` / `cmd_report` | report |
 
@@ -143,12 +145,13 @@ report, cycle, diff, doctor**. Shared by `run` and `attach`:
 3. `perf stat --per-thread -p` and `perf record -p` launch **independently** (no `--`), each
    with `_COLLECTOR_SETTLE_GRACE = 0.1 s`. Retry ladder (`collector.py:1098`): drop `-I` →
    drop co-joined memory → DWARF → fp.
-4. Samplers start (10 ms); `t0` is `_sample_clock()` → `freq_t0`/`rss_t0`. **Not
-   `time.monotonic()`:** perf's clock is the kernel's, which userspace may not read (a *time
-   namespace* shifted `CLOCK_MONOTONIC` by 26,161 s), and perf runs ahead of
-   `CLOCK_BOOTTIME` by ~0.9 ms/min. The collector also stamps the recording's ends on the
-   samplers' clock (`record_launch_t0`; `record_exit_t0` after writing), and
-   `_sample_clock_bias` turns those plus the samples into the offset.
+4. Samplers start (10 ms; GPU and CPU sensors 200 ms); `t0` is `_sample_clock()` →
+   `freq_t0`/`rss_t0`/`gpu_t0`/`cpu_sensor_t0`. **Not `time.monotonic()`:** perf's
+   clock is the kernel's, which userspace may not read (a *time namespace* shifted
+   `CLOCK_MONOTONIC` by 26,161 s), and perf runs ahead of `CLOCK_BOOTTIME` by ~0.9
+   ms/min. The collector also stamps the recording's ends on the samplers' clock
+   (`record_launch_t0`; `record_exit_t0` after writing), and `_sample_clock_bias`
+   turns those plus the samples into the offset.
 5. Target `SIGCONT`s; `_monitor_collectors` runs until the deadline, the collectors finish,
    or 2.0 s after the target exits.
 6. Samplers stopped (the last RSS reading is real: the target is alive) → target reaped
@@ -161,7 +164,7 @@ report, cycle, diff, doctor**. Shared by `run` and `attach`:
    its child is joined.
 9. **Raw recordings retired** — `_retire_raw` (`collector.py:931`); `meta.perf_data = {kept,
    bytes}` (`bytes` `None` if nothing was recorded).
-10. `freq.json`, `rss.json`, `meta.json`; `ProfileData` returns to `cli._finish`.
+10. `freq.json`, `rss.json`, `gpu.json`, `cpu_sensors.json`, `meta.json`; `ProfileData` returns to `cli._finish`.
 
 ### Report pipeline (`cli._analyze` → `cli._finish`)
 
@@ -174,7 +177,9 @@ when perf gave no stat intervals → `_load_mem_profile` / `_load_wait_profile` 
 `meta.json` carries `version, mode, target{…}, host, cpu_vendor, kernel, ncpus, freq,
 interval_ms, events[], metrics[], precise_event, callgraph, inline, thread_stats{…},
 memory{…}, wait{enabled,reason,detail}, perf_data{kept,bytes}, freq_t0, rss_t0, rss_peak,
-record_launch_t0, record_exit_t0, startup_grace, perf_version, elapsed_wall`. macOS adds
+gpu_t0, gpu_backend, gpu_device, gpu_mem_peak, gpu_gtt_peak, gpu_util_peak, cpu_sensor_t0,
+cpu_temp_source, cpu_power_source, record_launch_t0, record_exit_t0, startup_grace,
+perf_version, elapsed_wall`. macOS adds
 `backend`, `callgraph: "sample"`, `cpu_vendor: "Apple"`, `interval_ms: 50`, and no
 `perf_data` — read that with `.get()`. `perf_data` is not an input: `load_profile` reads
 only text and JSON, so `report`/`diff` regenerate byte-identically without the recordings.
@@ -193,7 +198,9 @@ directories older than the key.
 a **raw** `r"""..."""` string) and the Python renderers, assembled by `build_html`
 (`report_html.py:2576`) into one f-string. Data arrives as **bare globals in a `<script>`
 block emitted before `_JS`** (`report_html.py:2821`): `S`,
-`FREQ`/`FREQ_T0`, `RSS`/`RSS_T0`/`RSS_PEAK`, `MEM_*`, `MEMORY_HTML`/`OVERVIEW_HTML`,
+`FREQ`/`FREQ_T0`, `RSS`/`RSS_T0`/`RSS_PEAK`, `GPU`/`GPU_T0`/`GPU_*`,
+`CPU_SENS`/`CPU_SENS_T0`/`CPU_SENS_PLACEMENT`/`CPU_TEMP_SRC`/`CPU_POWER_SRC`,
+`MEM_*`, `MEMORY_HTML`/`OVERVIEW_HTML`,
 `THREAD_*`/`GROUP_OPTS`, `WAIT`, `T0`, `TSPAN`, `NCPU`, `TOTAL_CYCLES`, `CPU_TIME`,
 `MAX_FLAME_DEPTH`; then `<script>init();</script>`.
 
@@ -204,9 +211,10 @@ first hotspots table and first call tree are pre-rendered. `WAIT` is per-thread,
 from `T0`**, `null` when scheduler records do not overlap the sample window.
 
 **Cannot follow the selection:** Overview metrics (`perf stat --per-thread` counts once; perf
-refuses `-I` with it), the frequency chart, the RSS curve. Curves are placed by
-`freq_t0`/`rss_t0`, *measured*: `_sample_clock_bias` compares the last sample with the
-recording's exit, refuses the correction when samples claim a longer span, and adds the offset
+refuses `-I` with it), the frequency chart, the RSS curve, and the GPU / Temperature / Power
+curves. Curves are placed by `freq_t0`/`rss_t0`/`gpu_t0`/`cpu_sensor_t0`, *measured*:
+`_sample_clock_bias` compares the last sample with the recording's exit, refuses the correction
+when samples claim a longer span, and adds the offset
 — uncorrected the charts draw *empty*. `_place_curve` keeps whichever placement lands more
 readings on the window; when the offset loses, the first reading belongs at the first sample.
 `rssBuckets` fills *interior* gaps only. Escaping: `esc()` / `escHtml()`; numeric sort keys in
@@ -238,6 +246,15 @@ Behaviour, not tutorial — the README does not teach the UI.
   selector** — a process is one address space (per-thread `statm` and `RssAnon`/`RssFile`
   report the total: 312.4 MiB from all four threads of a 4-thread process with 300 MiB on one).
   The Memory tab follows the scope. `--no-rss` removes curve and peak row.
+- **GPU / Temperature / Power chart modes.** Buttons are emitted only when their data exists,
+  so a 5-field `gpu.json` from an older profile still renders without empty modes. GPU Memory
+  draws VRAM (orange, dashed peak line) and GTT/system RAM (blue dashed, separate peak) on the
+  same byte axis; `gpu.json` rows are 8-field `[t, busy_pct, vram_used, vram_total, sclk_mhz,
+  gtt_used, temp_mc, power_uw]` and `cpu_sensors.json` rows are `[t, temp_mc, power_w]`.
+  Temperature (°C) and Power (W) draw GPU and CPU together; both are device/package-wide and
+  do not follow the thread selector. CPU temperature comes from hwmon (`k10temp`/`coretemp`);
+  CPU power is RAPL `energy_uj` deltas, best-effort — on this laptop `energy_uj` is root-only,
+  so the power mode shows only the GPU line. `--no-gpu` skips the GPU sampler.
 - **Grouping by name.** One entry per thread name (`ThreadPool ×54` → one line) covering *every*
   thread of that name. Hotspots, utilization and the flame graph merge members' samples (a
   16-thread pipeline reads as up to 16 cores). Overview counters are **summed before anything
@@ -299,9 +316,10 @@ change to both docs.
   a **fixed point** and preserves line terminators — assert the *parse*, never the size.
   `_UNRESOLVED_FRAME_RE` requires 4+ hex digits on purpose: a null frame's bare `0` is left
   alone (`0 [unknown]`).
-- **`load_profile` returns a fixed-shape 9-tuple**: `(meta, stat, script_path,
-  mem_report_path, wait_path, freq_timeline, thread_stats, rss_timeline, gpu_timeline)`. Index 6 is the
-  thread map slot *even when `None`*; consumers index positionally.
+- **`load_profile` returns a fixed-shape 10-tuple**: `(meta, stat, script_path,
+  mem_report_path, wait_path, freq_timeline, thread_stats, rss_timeline, gpu_timeline,
+  cpu_sensor_timeline)`. Index 6 is the thread map slot *even when `None`*; consumers index
+  positionally.
 - **`perf` exits 0 with an empty report when it rejects a `--sort` key.** `_memory_report`
   has a 5-attempt ladder over `_MEMORY_SORT` and treats "rc 0 + empty" as **failure**
   (`_perf_error_summary`, `collector.py:322`). `perf report` has no `tgid` key — `pid`

@@ -84,6 +84,7 @@ class ProfileData:
     rss_timeline: list | None = None
     thread_stats: ThreadStatMap | None = None
     gpu_timeline: list | None = None
+    cpu_sensor_timeline: list | None = None
 
 
 @dataclass
@@ -517,6 +518,16 @@ def _read_sysfs(path: str) -> str | None:
         return None
 
 
+def _read_sysfs_int(path: str) -> int | None:
+    raw = _read_sysfs(path)
+    if raw is None:
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        return None
+
+
 def _read_amdgpu_busy(dev: str) -> int | None:
     raw = _read_sysfs(os.path.join(dev, "gpu_busy_percent"))
     if raw is None:
@@ -557,13 +568,58 @@ def _read_amdgpu_sclk_mhz(dev: str) -> float | None:
     return None
 
 
-def _read_amdgpu_sample(dev: str) -> dict:
+def _read_amdgpu_gtt(dev: str) -> tuple[int | None, int | None]:
+    used = _read_sysfs_int(os.path.join(dev, "mem_info_gtt_used"))
+    total = _read_sysfs_int(os.path.join(dev, "mem_info_gtt_total"))
+    return used, total
+
+
+def _find_amdgpu_hwmon(dev: str) -> str | None:
+    hwmon = os.path.join(dev, "hwmon")
+    try:
+        names = sorted(os.listdir(hwmon))
+    except OSError:
+        return None
+    for name in names:
+        path = os.path.join(hwmon, name)
+        if os.path.isdir(path):
+            return path
+    return None
+
+
+def _read_hwmon_temp_mc(hwmon: str | None) -> int | None:
+    if not hwmon:
+        return None
+    # millidegrees C
+    for name in ("temp1_input", "temp2_input"):
+        v = _read_sysfs_int(os.path.join(hwmon, name))
+        if v is not None:
+            return v
+    return None
+
+
+def _read_hwmon_power_uw(hwmon: str | None) -> int | None:
+    if not hwmon:
+        return None
+    # microwatts (amdgpu exposes power1_average/power1_input)
+    for name in ("power1_average", "power1_input"):
+        v = _read_sysfs_int(os.path.join(hwmon, name))
+        if v is not None:
+            return v
+    return None
+
+
+def _read_amdgpu_sample(dev: str, hwmon: str | None = None) -> dict:
     mem_used, mem_total = _read_amdgpu_mem(dev)
+    gtt_used, _gtt_total = _read_amdgpu_gtt(dev)
     return {
         "busy_pct": _read_amdgpu_busy(dev),
         "mem_used_bytes": mem_used,
         "mem_total_bytes": mem_total,
         "freq_mhz": _read_amdgpu_sclk_mhz(dev),
+        "gtt_used_bytes": gtt_used,
+        "temp_mc": _read_hwmon_temp_mc(hwmon),
+        "power_uw": _read_hwmon_power_uw(hwmon),
     }
 
 
@@ -583,12 +639,14 @@ class _GpuSampler:
         self.backend: str | None = None
         self.device: str | None = None
         self._dev: str | None = None
+        self._hwmon: str | None = None
 
     def detect(self) -> bool:
         dev = _find_amdgpu_device()
         if dev is None:
             return False
         self._dev = dev
+        self._hwmon = _find_amdgpu_hwmon(dev)
         self.backend = "amdgpu-sysfs"
         # best-effort device name
         card = os.path.basename(os.path.dirname(dev))
@@ -613,7 +671,7 @@ class _GpuSampler:
         assert self._dev is not None
         self.t0 = _sample_clock()
         while not self._stop.is_set():
-            s = _read_amdgpu_sample(self._dev)
+            s = _read_amdgpu_sample(self._dev, self._hwmon)
             if any(v is not None for v in s.values()):
                 self.samples.append([
                     _sample_clock() - self.t0,
@@ -621,6 +679,9 @@ class _GpuSampler:
                     s["mem_used_bytes"],
                     s["mem_total_bytes"],
                     s["freq_mhz"],
+                    s["gtt_used_bytes"],
+                    s["temp_mc"],
+                    s["power_uw"],
                 ])
             self._stop.wait(self.interval)
 
@@ -654,6 +715,126 @@ class _RssSampler:
             rss = _read_rss(self.pid)
             if rss is not None:
                 self.samples.append((_sample_clock() - t0, rss))
+            self._stop.wait(self.interval)
+
+
+def _find_cpu_temp_path() -> str | None:
+    # k10temp/coretemp package temp (millidegrees C). On this AMD laptop
+    # k10temp is hwmon4/temp1_input and reads ~39 C at idle; an unfiltered
+    # "temp1_input" scan would pick acpitz or the battery instead.
+    for name in ("k10temp", "coretemp", "zenpower"):
+        for hw in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
+            n = _read_sysfs(os.path.join(hw, "name"))
+            if n != name:
+                continue
+            for f in ("temp1_input", "tctl_input", "temp2_input"):
+                p = os.path.join(hw, f)
+                if os.path.exists(p):
+                    return p
+    for hw in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
+        n = _read_sysfs(os.path.join(hw, "name")) or ""
+        if not any(k in n.lower() for k in ("cpu", "k10", "core")):
+            continue
+        p = os.path.join(hw, "temp1_input")
+        if os.path.exists(p):
+            return p
+    return None
+
+
+def _find_rapl_energy_path() -> tuple[str | None, float | None]:
+    # Returns (energy_uj_path, max_range_uj_or_none). CPU package power is
+    # best-effort: on this host intel-rapl:0/energy_uj exists but is root-only
+    # (Permission denied), so the readability probe skips it.
+    for base in sorted(glob.glob("/sys/class/powercap/*")):
+        name = _read_sysfs(os.path.join(base, "name"))
+        if name not in {"package-0", "core"} and not os.path.basename(base).startswith("intel-rapl"):
+            continue
+        energy = os.path.join(base, "energy_uj")
+        if not os.path.exists(energy):
+            continue
+        try:
+            with open(energy, encoding="utf-8") as f:
+                f.read()
+        except OSError:
+            continue
+        max_range = _read_sysfs_int(os.path.join(base, "max_energy_range_uj"))
+        return energy, float(max_range) if max_range else None
+    return None, None
+
+
+def _read_cpu_sample(temp_path: str | None, energy_path: str | None) -> dict:
+    temp_mc = _read_sysfs_int(temp_path) if temp_path else None
+    energy_uj = _read_sysfs_int(energy_path) if energy_path else None
+    return {"temp_mc": temp_mc, "energy_uj": energy_uj}
+
+
+class _CpuSensorSampler:
+    """Background sampler for CPU temperature and (best-effort) package power.
+
+    Power uses RAPL energy_uj deltas when readable; temperature uses hwmon
+    (k10temp/coretemp). Either source may be missing.
+    """
+
+    def __init__(self, interval: float = 0.5):
+        self.interval = interval
+        self.samples: list[list] = []
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self.t0: float | None = None
+        self.temp_path: str | None = None
+        self.energy_path: str | None = None
+        self.energy_max: float | None = None
+        self.temp_source: str | None = None
+        self.power_source: str | None = None
+
+    def detect(self) -> bool:
+        self.temp_path = _find_cpu_temp_path()
+        self.energy_path, self.energy_max = _find_rapl_energy_path()
+        if self.temp_path:
+            self.temp_source = (_read_sysfs(os.path.join(os.path.dirname(self.temp_path), "name"))
+                                or os.path.basename(self.temp_path))
+        if self.energy_path:
+            base = os.path.dirname(self.energy_path)
+            self.power_source = _read_sysfs(os.path.join(base, "name")) or "rapl"
+        return self.temp_path is not None or self.energy_path is not None
+
+    def start(self) -> bool:
+        if self.temp_path is None and self.energy_path is None:
+            self.detect()
+        if self.temp_path is None and self.energy_path is None:
+            return False
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+        return True
+
+    def stop(self) -> list[list]:
+        self._stop.set()
+        if self._thread:
+            self._thread.join(timeout=2)
+        return self.samples
+
+    def _run(self) -> None:
+        self.t0 = _sample_clock()
+        prev_energy = None
+        prev_t = None
+        while not self._stop.is_set():
+            now = _sample_clock()
+            s = _read_cpu_sample(self.temp_path, self.energy_path)
+            power_w = None
+            energy = s["energy_uj"]
+            if energy is not None and prev_energy is not None and prev_t is not None:
+                dt = now - prev_t
+                de = float(energy) - float(prev_energy)
+                if de < 0 and self.energy_max:
+                    de += self.energy_max
+                if dt > 0 and de >= 0:
+                    power_w = (de / 1_000_000.0) / dt
+            if energy is not None:
+                prev_energy = energy
+                prev_t = now
+            if s["temp_mc"] is not None or power_w is not None:
+                self.samples.append([now - self.t0, s["temp_mc"], power_w])
             self._stop.wait(self.interval)
 
 
@@ -1196,6 +1377,7 @@ def _collect_combined(
     freq_sampler: _FreqSampler | None = None
     rss_sampler: _RssSampler | None = None
     gpu_sampler: _GpuSampler | None = None
+    cpu_sensor_sampler: _CpuSensorSampler | None = None
     active_memory_plan = memory_plan
     active_callgraph = callgraph_mode
     active_interval_ms = interval_ms
@@ -1276,6 +1458,12 @@ def _collect_combined(
                     gpu_sampler = None
             except Exception:
                 gpu_sampler = None
+        try:
+            cpu_sensor_sampler = _CpuSensorSampler(interval=0.2)
+            if not cpu_sensor_sampler.start():
+                cpu_sensor_sampler = None
+        except Exception:
+            cpu_sensor_sampler = None
         if record_process is not None:
             # The clock perf prints its sample timestamps on, read at the moment
             # the recording starts; its exit is stamped the same way below. What
@@ -1372,6 +1560,9 @@ def _collect_combined(
     gpu_timeline: list | None = None
     if gpu_sampler is not None:
         gpu_timeline = gpu_sampler.stop()
+    cpu_sensor_timeline: list | None = None
+    if cpu_sensor_sampler is not None:
+        cpu_sensor_timeline = cpu_sensor_sampler.stop()
 
     if record_result is not None and not record_result.ok:
         warnings.append(f"perf record failed: {_collector_error(record_result)}")
@@ -1489,6 +1680,9 @@ def _collect_combined(
     if gpu_timeline:
         with open(os.path.join(outdir, "gpu.json"), "w", encoding="utf-8") as destination:
             json.dump(gpu_timeline, destination)
+    if cpu_sensor_timeline:
+        with open(os.path.join(outdir, "cpu_sensors.json"), "w", encoding="utf-8") as destination:
+            json.dump(cpu_sensor_timeline, destination)
 
     target_meta: dict = {
         "cmd": target_cmd,
@@ -1545,7 +1739,11 @@ def _collect_combined(
         "gpu_backend": getattr(gpu_sampler, "backend", None),
         "gpu_device": getattr(gpu_sampler, "device", None),
         "gpu_mem_peak": max((s[2] for s in gpu_timeline if len(s) > 2 and s[2] is not None), default=None) if gpu_timeline else None,
+        "gpu_gtt_peak": max((s[5] for s in gpu_timeline if len(s) > 5 and s[5] is not None), default=None) if gpu_timeline else None,
         "gpu_util_peak": max((s[1] for s in gpu_timeline if len(s) > 1 and s[1] is not None), default=None) if gpu_timeline else None,
+        "cpu_sensor_t0": getattr(cpu_sensor_sampler, "t0", None),
+        "cpu_temp_source": getattr(cpu_sensor_sampler, "temp_source", None),
+        "cpu_power_source": getattr(cpu_sensor_sampler, "power_source", None),
         "startup_grace": startup_grace if pid is None else None,
         "perf_version": perf_version(),
         "elapsed_wall": elapsed,
@@ -1564,6 +1762,7 @@ def _collect_combined(
         rss_timeline=rss_timeline,
         thread_stats=thread_stats,
         gpu_timeline=gpu_timeline,
+        cpu_sensor_timeline=cpu_sensor_timeline,
     )
 
 
@@ -1659,6 +1858,12 @@ def collect(
                 gpu_sampler = None
         except Exception:
             gpu_sampler = None
+    try:
+        cpu_sensor_sampler = _CpuSensorSampler(interval=0.2)
+        if not cpu_sensor_sampler.start():
+            cpu_sensor_sampler = None
+    except Exception:
+        cpu_sensor_sampler = None
 
     # ---- pass 1: perf stat --------------------------------------------------
     stat_data = StatData()
@@ -1903,6 +2108,13 @@ def collect(
             gpu_path = os.path.join(outdir, "gpu.json")
             with open(gpu_path, "w", encoding="utf-8") as f:
                 json.dump(gpu_timeline, f)
+    cpu_sensor_timeline: list | None = None
+    if cpu_sensor_sampler is not None:
+        cpu_sensor_timeline = cpu_sensor_sampler.stop()
+        if cpu_sensor_timeline:
+            p = os.path.join(outdir, "cpu_sensors.json")
+            with open(p, "w", encoding="utf-8") as f:
+                json.dump(cpu_sensor_timeline, f)
     if rss_timeline:
         rss_path = os.path.join(outdir, "rss.json")
         with open(rss_path, "w", encoding="utf-8") as f:
@@ -1950,16 +2162,15 @@ def collect(
         "gpu_backend": getattr(gpu_sampler, "backend", None),
         "gpu_device": getattr(gpu_sampler, "device", None),
         "gpu_mem_peak": max((s[2] for s in gpu_timeline if len(s) > 2 and s[2] is not None), default=None) if gpu_timeline else None,
+        "gpu_gtt_peak": max((s[5] for s in gpu_timeline if len(s) > 5 and s[5] is not None), default=None) if gpu_timeline else None,
         "gpu_util_peak": max((s[1] for s in gpu_timeline if len(s) > 1 and s[1] is not None), default=None) if gpu_timeline else None,
+        "cpu_sensor_t0": getattr(cpu_sensor_sampler, "t0", None),
+        "cpu_temp_source": getattr(cpu_sensor_sampler, "temp_source", None),
+        "cpu_power_source": getattr(cpu_sensor_sampler, "power_source", None),
         "perf_version": perf_version(),
         "elapsed_wall": elapsed,
     }
     _write_meta(outdir, meta)
-
-    if freq_timeline:
-        freq_path = os.path.join(outdir, "freq.json")
-        with open(freq_path, "w", encoding="utf-8") as f:
-            json.dump(freq_timeline, f)
 
     return ProfileData(
         outdir=outdir,
@@ -1973,6 +2184,7 @@ def collect(
         freq_timeline=freq_timeline,
         rss_timeline=rss_timeline,
         gpu_timeline=gpu_timeline,
+        cpu_sensor_timeline=cpu_sensor_timeline,
     )
 
 
@@ -2021,7 +2233,14 @@ def load_profile(
     if os.path.exists(gpu_path):
         with open(gpu_path, encoding="utf-8") as f:
             gpu_timeline = json.load(f)
-    # fixed shape: thread_stats keeps index 6, memory timeline follows it, then GPU.
-    # `vperf report` reads the same slots whether or not threads were parsed.
+    cpu_sensors_path = os.path.join(outdir, "cpu_sensors.json")
+    cpu_sensor_timeline: list | None = None
+    if os.path.exists(cpu_sensors_path):
+        with open(cpu_sensors_path, encoding="utf-8") as f:
+            cpu_sensor_timeline = json.load(f)
+    # fixed shape: thread_stats keeps index 6, memory timeline follows it, then GPU,
+    # then CPU sensors. `vperf report` reads the same slots whether or not threads
+    # were parsed.
     return (meta, stat, script_path, mem_report_path, wait_path, freq_timeline,
-            thread_stats if include_threads else None, rss_timeline, gpu_timeline)
+            thread_stats if include_threads else None, rss_timeline, gpu_timeline,
+            cpu_sensor_timeline)

@@ -477,6 +477,8 @@ function renderChart(){
                 :chartMode==='mem'?rssSvg(g,H,pad_t,ph)
                 :chartMode==='gpu'?gpuUtilSvg(g,H,pad_t,ph)
                 :chartMode==='gpu_mem'?gpuMemSvg(g,H,pad_t,ph)
+                :chartMode==='temp'?tempSvg(g,H,pad_t,ph)
+                :chartMode==='power'?powerSvg(g,H,pad_t,ph)
                 :utilSvg(g,H,pad_t,ph);
  updateSelectionChrome();}
 
@@ -773,7 +775,7 @@ function gpuEnvelope(){
  for(i=0;i<GPU.length;i++){
   g=GPU[i];
   t=GPU_T0!==null?GPU_T0+g[0]:g[0];
-  out.push([t,g[1],g[2],g[3],g[4]]);
+  out.push([t,g[1],g[2],g[3],g[4],g[5],g[6],g[7]]);
  }
  return out;}
 
@@ -809,10 +811,15 @@ function gpuUtilSvg(g,H,pad_t,ph){
 
 function gpuMemSvg(g,H,pad_t,ph){
  if(!GPU.length) return rssEmpty(g,H,'GPU memory was not collected in this profile.');
- var env=gpuEnvelope(),i,e,peak=GPU_MEM_PEAK||0;
- for(i=0;i<env.length;i++) if(env[i][2]!==null && env[i][2]>peak) peak=env[i][2];
- if(peak<=0) return rssEmpty(g,H, windowGapMsg(GPU_PLACEMENT||CURVE_PLACEMENT));
- var unit=rssUnit(peak),div=unit[0],ymax=peak/div;
+ var env=gpuEnvelope(),i,e,peak=GPU_MEM_PEAK||0,gttPeak=GPU_GTT_PEAK||0;
+ for(i=0;i<env.length;i++){
+  if(env[i][2]!==null && env[i][2]>peak) peak=env[i][2];
+  if(env[i][5]!==null && env[i][5]>gttPeak) gttPeak=env[i][5];
+ }
+ var showGtt=gttPeak>0;
+ var top=Math.max(peak,gttPeak);
+ if(top<=0) return rssEmpty(g,H, windowGapMsg(GPU_PLACEMENT||CURVE_PLACEMENT));
+ var unit=rssUnit(top),div=unit[0],ymax=top/div;
  function X(t){return GPU_T0===null?g.pad_l+(t-env[0][0])/Math.max((env[env.length-1][0]-env[0][0]),1e-9)*g.pw:timeToX(t,g);}
  function Y(v){return pad_t+ph-Math.min(v/ymax,1)*ph;}
  var svg='<svg xmlns="http://www.w3.org/2000/svg" width="'+g.W+'" height="'+H
@@ -825,22 +832,143 @@ function gpuMemSvg(g,H,pad_t,ph){
   svg+='<text x="'+(g.pad_l-6)+'" y="'+(y+4).toFixed(1)+'" text-anchor="end" fill="#999">'+(gr).toFixed(ymax>=10?1:2)+'</text>';
  }
  svg+=shadeSvg(g,H,pad_t,ph);
- var pts='',n=0;
+ var pts='',gpts='',n=0,ng=0;
  for(i=0;i<env.length;i++){
-  e=env[i]; if(e[2]===null||e[2]===undefined) continue;
+  e=env[i];
   if(GPU_T0!==null && (e[0]<T0||e[0]>T0+TSPAN)) continue;
-  pts+=X(e[0]).toFixed(1)+','+Y(e[2]/div).toFixed(1)+' '; n++;}
- if(!n) return rssEmpty(g,H, windowGapMsg(GPU_PLACEMENT||CURVE_PLACEMENT));
- svg+='<polyline points="'+pts+'" fill="none" stroke="#ffb340" stroke-width="1.5"/>';
- var py=Y(ymax).toFixed(1);
- svg+='<line x1="'+g.pad_l+'" y1="'+py+'" x2="'+(g.W-10)+'" y2="'+py
-   +'" stroke="#4a5570" stroke-width="1" stroke-dasharray="4,3"/>';
- svg+='<text x="'+(g.W-10)+'" y="'+(pad_t+10)+'" text-anchor="end" fill="#bbb" font-size="10">peak '
-   +ymax.toFixed(ymax>=10?1:2)+' '+unit[1]+'</text>';
+  if(e[2]!==null&&e[2]!==undefined){ pts+=X(e[0]).toFixed(1)+','+Y(e[2]/div).toFixed(1)+' '; n++; }
+  if(showGtt && e[5]!==null&&e[5]!==undefined){ gpts+=X(e[0]).toFixed(1)+','+Y(e[5]/div).toFixed(1)+' '; ng++; }
+ }
+ if(!n && !ng) return rssEmpty(g,H, windowGapMsg(GPU_PLACEMENT||CURVE_PLACEMENT));
+ if(pts) svg+='<polyline points="'+pts+'" fill="none" stroke="#ffb340" stroke-width="1.5"/>';
+ if(gpts) svg+='<polyline points="'+gpts+'" fill="none" stroke="#8fd3ff" stroke-width="1.2" stroke-dasharray="4,2"/>';
+ var py=Y(peak/div).toFixed(1);
+ if(peak>0){ svg+='<line x1="'+g.pad_l+'" y1="'+py+'" x2="'+(g.W-10)+'" y2="'+py
+   +'" stroke="#4a5570" stroke-width="1" stroke-dasharray="4,3"/>'; }
+ var label='VRAM peak '+(peak/div).toFixed(ymax>=10?1:2)+' '+unit[1];
+ if(showGtt) label+='  GTT peak '+(gttPeak/div).toFixed(ymax>=10?1:2)+' '+unit[1];
+ svg+='<text x="'+(g.W-10)+'" y="'+(pad_t+10)+'" text-anchor="end" fill="#bbb" font-size="10">'+escHtml(label)+'</text>';
  svg+='<text x="'+(g.pad_l-44)+'" y="'+(pad_t+10)+'" fill="#bbb">'+unit[1]+'</text>';
  var dev=(GPU_META&&GPU_META.device)?(' ('+GPU_META.device+')'):'';
- svg+='<text x="'+(g.W-10)+'" y="'+(pad_t+22)+'" text-anchor="end" fill="#777" font-size="10">device-wide'+escHtml(dev)+'</text>';
+ var note='device-wide'+dev+(showGtt?'  orange=VRAM blue=GTT(system RAM)':'');
+ svg+='<text x="'+(g.W-10)+'" y="'+(pad_t+22)+'" text-anchor="end" fill="#777" font-size="10">'+escHtml(note)+'</text>';
  if(GPU_T0!==null) svg+=timeLabels(g,H);
+ svg+='</svg>';
+ return svg;}
+
+function cpuSensEnvelope(){
+ var out=[],i,s,t;
+ for(i=0;i<CPU_SENS.length;i++){
+  s=CPU_SENS[i];
+  t=CPU_SENS_T0!==null?CPU_SENS_T0+s[0]:s[0];
+  out.push([t,s[1],s[2]]);
+ }
+ return out;}
+
+function envX(t,env,t0,g){
+ if(t0!==null) return timeToX(t,g);
+ if(!env.length) return g.pad_l;
+ var span=Math.max(env[env.length-1][0]-env[0][0],1e-9);
+ return g.pad_l+(t-env[0][0])/span*g.pw;}
+
+function tempSvg(g,H,pad_t,ph){
+ var hasGpu=false,hasCpu=false,i;
+ for(i=0;i<GPU.length;i++){ if(GPU[i][6]!==null&&GPU[i][6]!==undefined){ hasGpu=true; break; } }
+ for(i=0;i<CPU_SENS.length;i++){ if(CPU_SENS[i][1]!==null&&CPU_SENS[i][1]!==undefined){ hasCpu=true; break; } }
+ if(!hasGpu && !hasCpu) return rssEmpty(g,H,'Temperature was not collected in this profile.');
+ var genv=gpuEnvelope(), cenv=cpuSensEnvelope();
+ var all=[],e;
+ for(i=0;i<genv.length;i++){ e=genv[i]; if(e[6]!==null&&e[6]!==undefined) all.push(e[6]/1000); }
+ for(i=0;i<cenv.length;i++){ e=cenv[i]; if(e[1]!==null&&e[1]!==undefined) all.push(e[1]/1000); }
+ if(!all.length) return rssEmpty(g,H, windowGapMsg(CPU_SENS_PLACEMENT||GPU_PLACEMENT||CURVE_PLACEMENT));
+ var ymax=Math.max.apply(null,all)*1.1; if(ymax<=0) ymax=100;
+ var ymin=Math.min.apply(null,all); ymin=Math.max(0, Math.floor(ymin-10));
+ var span=ymax-ymin; if(span<=0) span=1;
+ function Xg(t){return envX(t,genv,GPU_T0,g);}
+ function Xc(t){return envX(t,cenv,CPU_SENS_T0,g);}
+ function Y(v){return pad_t+ph-Math.min(Math.max((v-ymin)/span,0),1)*ph;}
+ var svg='<svg xmlns="http://www.w3.org/2000/svg" width="'+g.W+'" height="'+H
+   +'" font-family="Verdana,sans-serif" font-size="11">';
+ var step=niceAxes(span),gr;
+ var start=Math.ceil(ymin/step)*step;
+ for(gr=start;gr<=ymax+1e-9;gr+=step){
+  var y=Y(gr);
+  svg+='<line x1="'+g.pad_l+'" y1="'+y.toFixed(1)+'" x2="'+(g.W-10)+'" y2="'+y.toFixed(1)
+    +'" stroke="#333" stroke-width="1"/>';
+  svg+='<text x="'+(g.pad_l-6)+'" y="'+(y+4).toFixed(1)+'" text-anchor="end" fill="#999">'+gr.toFixed(0)+'</text>';
+ }
+ svg+=shadeSvg(g,H,pad_t,ph);
+ var pts='',n=0;
+ if(hasGpu){
+  for(i=0;i<genv.length;i++){
+   e=genv[i]; if(e[6]===null||e[6]===undefined) continue;
+   if(GPU_T0!==null&&(e[0]<T0||e[0]>T0+TSPAN)) continue;
+   pts+=Xg(e[0]).toFixed(1)+','+Y(e[6]/1000).toFixed(1)+' '; n++; }
+  if(pts) svg+='<polyline points="'+pts+'" fill="none" stroke="#ff7b72" stroke-width="1.5"/>';
+ }
+ var cpts='',nc=0;
+ if(hasCpu){
+  for(i=0;i<cenv.length;i++){
+   e=cenv[i]; if(e[1]===null||e[1]===undefined) continue;
+   if(CPU_SENS_T0!==null&&(e[0]<T0||e[0]>T0+TSPAN)) continue;
+   cpts+=Xc(e[0]).toFixed(1)+','+Y(e[1]/1000).toFixed(1)+' '; nc++; }
+  if(cpts) svg+='<polyline points="'+cpts+'" fill="none" stroke="#79c0ff" stroke-width="1.5" stroke-dasharray="4,2"/>';
+ }
+ if(!n && !nc) return rssEmpty(g,H, windowGapMsg(CPU_SENS_PLACEMENT||GPU_PLACEMENT||CURVE_PLACEMENT));
+ svg+='<text x="'+(g.pad_l-44)+'" y="'+(pad_t+10)+'" fill="#bbb">°C</text>';
+ var note=(hasGpu?'red=GPU':'')+(hasGpu&&hasCpu?' ':'');
+ note+=(hasCpu?'blue=CPU'+(CPU_TEMP_SRC?(' ('+CPU_TEMP_SRC+')'):''):'')+'  device/package-wide';
+ svg+='<text x="'+(g.W-10)+'" y="'+(pad_t+10)+'" text-anchor="end" fill="#777" font-size="10">'+escHtml(note)+'</text>';
+ if(GPU_T0!==null||CPU_SENS_T0!==null) svg+=timeLabels(g,H);
+ svg+='</svg>';
+ return svg;}
+
+function powerSvg(g,H,pad_t,ph){
+ var hasGpu=false,hasCpu=false,i;
+ for(i=0;i<GPU.length;i++){ if(GPU[i][7]!==null&&GPU[i][7]!==undefined){ hasGpu=true; break; } }
+ for(i=0;i<CPU_SENS.length;i++){ if(CPU_SENS[i][2]!==null&&CPU_SENS[i][2]!==undefined){ hasCpu=true; break; } }
+ if(!hasGpu && !hasCpu) return rssEmpty(g,H,'Power was not collected in this profile (CPU RAPL may need permissions).');
+ var genv=gpuEnvelope(), cenv=cpuSensEnvelope();
+ var all=[],e;
+ for(i=0;i<genv.length;i++){ e=genv[i]; if(e[7]!==null&&e[7]!==undefined) all.push(e[7]/1000000); }
+ for(i=0;i<cenv.length;i++){ e=cenv[i]; if(e[2]!==null&&e[2]!==undefined) all.push(e[2]); }
+ if(!all.length) return rssEmpty(g,H, windowGapMsg(CPU_SENS_PLACEMENT||GPU_PLACEMENT||CURVE_PLACEMENT));
+ var ymax=Math.max.apply(null,all)*1.1; if(ymax<=0) ymax=10;
+ function Xg(t){return envX(t,genv,GPU_T0,g);}
+ function Xc(t){return envX(t,cenv,CPU_SENS_T0,g);}
+ function Y(v){return pad_t+ph-Math.min(Math.max(v/ymax,0),1)*ph;}
+ var svg='<svg xmlns="http://www.w3.org/2000/svg" width="'+g.W+'" height="'+H
+   +'" font-family="Verdana,sans-serif" font-size="11">';
+ var step=niceAxes(ymax),gr;
+ for(gr=0;gr<=ymax+1e-9;gr+=step){
+  var y=Y(gr);
+  svg+='<line x1="'+g.pad_l+'" y1="'+y.toFixed(1)+'" x2="'+(g.W-10)+'" y2="'+y.toFixed(1)
+    +'" stroke="#333" stroke-width="1"/>';
+  svg+='<text x="'+(g.pad_l-6)+'" y="'+(y+4).toFixed(1)+'" text-anchor="end" fill="#999">'+gr.toFixed(ymax>=20?0:1)+'</text>';
+ }
+ svg+=shadeSvg(g,H,pad_t,ph);
+ var pts='',n=0;
+ if(hasGpu){
+  for(i=0;i<genv.length;i++){
+   e=genv[i]; if(e[7]===null||e[7]===undefined) continue;
+   if(GPU_T0!==null&&(e[0]<T0||e[0]>T0+TSPAN)) continue;
+   pts+=Xg(e[0]).toFixed(1)+','+Y(e[7]/1000000).toFixed(1)+' '; n++; }
+  if(pts) svg+='<polyline points="'+pts+'" fill="none" stroke="#d2a8ff" stroke-width="1.5"/>';
+ }
+ var cpts='',nc=0;
+ if(hasCpu){
+  for(i=0;i<cenv.length;i++){
+   e=cenv[i]; if(e[2]===null||e[2]===undefined) continue;
+   if(CPU_SENS_T0!==null&&(e[0]<T0||e[0]>T0+TSPAN)) continue;
+   cpts+=Xc(e[0]).toFixed(1)+','+Y(e[2]).toFixed(1)+' '; nc++; }
+  if(cpts) svg+='<polyline points="'+cpts+'" fill="none" stroke="#ffa657" stroke-width="1.5" stroke-dasharray="4,2"/>';
+ }
+ if(!n && !nc) return rssEmpty(g,H, windowGapMsg(CPU_SENS_PLACEMENT||GPU_PLACEMENT||CURVE_PLACEMENT));
+ svg+='<text x="'+(g.pad_l-44)+'" y="'+(pad_t+10)+'" fill="#bbb">W</text>';
+ var note=(hasGpu?'purple=GPU':'')+(hasGpu&&hasCpu?' ':'');
+ note+=(hasCpu?'orange=CPU'+(CPU_POWER_SRC?(' ('+CPU_POWER_SRC+')'):''):'')+'  device/package-wide';
+ svg+='<text x="'+(g.W-10)+'" y="'+(pad_t+10)+'" text-anchor="end" fill="#777" font-size="10">'+escHtml(note)+'</text>';
+ if(GPU_T0!==null||CPU_SENS_T0!==null) svg+=timeLabels(g,H);
  svg+='</svg>';
  return svg;}
 
@@ -2656,7 +2784,8 @@ def build_html(meta: dict, samples: list, m: MetricsReport, prof: StackProfile,
                wp: WaitProfile | None = None,
                freq_timeline: list | None = None,
                rss_timeline: list | None = None,
-               gpu_timeline: list | None = None) -> str:
+               gpu_timeline: list | None = None,
+               cpu_sensor_timeline: list | None = None) -> str:
     ncpu = meta.get("ncpus", 1)
     memory_meta = meta.get("memory", {})
     memory_backend = memory_meta.get("backend")
@@ -2704,23 +2833,41 @@ def build_html(meta: dict, samples: list, m: MetricsReport, prof: StackProfile,
         meta.get("cpu_vendor"))).replace("</", "<\\/")
     gpu_json = json.dumps(gpu_timeline or []).replace("</", "<\\/")
     has_gpu = bool(gpu_timeline)
+    has_temp = (any(len(s) > 6 and s[6] is not None for s in (gpu_timeline or []))
+                or any(len(s) > 1 and s[1] is not None for s in (cpu_sensor_timeline or [])))
+    has_power = (any(len(s) > 7 and s[7] is not None for s in (gpu_timeline or []))
+                 or any(len(s) > 2 and s[2] is not None for s in (cpu_sensor_timeline or [])))
     gpu_buttons = ""
     if has_gpu:
-        gpu_buttons = (
+        gpu_buttons += (
             "<button class=\"mode-btn\" data-mode=\"gpu\" onclick=\"setChartMode('gpu')\">GPU Utilization</button>\n"
-            "<button class=\"mode-btn\" data-mode=\"gpu_mem\" onclick=\"setChartMode('gpu_mem')\">GPU Memory</button>"
+            "<button class=\"mode-btn\" data-mode=\"gpu_mem\" onclick=\"setChartMode('gpu_mem')\">GPU Memory</button>\n"
         )
+    if has_temp:
+        gpu_buttons += "<button class=\"mode-btn\" data-mode=\"temp\" onclick=\"setChartMode('temp')\">Temperature</button>\n"
+    if has_power:
+        gpu_buttons += "<button class=\"mode-btn\" data-mode=\"power\" onclick=\"setChartMode('power')\">Power</button>\n"
+    gpu_buttons = gpu_buttons.rstrip()
     bias = _sample_clock_bias(meta, t0, tspan)
     gpu_kind, gpu_t0 = _place_curve(meta.get("gpu_t0"), t0, tspan,
                                     gpu_timeline, bias)
     gpu_t0_json = "null" if gpu_t0 is None else repr(float(gpu_t0))
     gpu_mem_peak = meta.get("gpu_mem_peak")
     gpu_mem_peak_json = "0" if gpu_mem_peak is None else repr(int(gpu_mem_peak))
+    gpu_gtt_peak = meta.get("gpu_gtt_peak")
+    gpu_gtt_peak_json = "0" if gpu_gtt_peak is None else repr(int(gpu_gtt_peak))
     gpu_meta_json = json.dumps({
         "backend": meta.get("gpu_backend"),
         "device": meta.get("gpu_device"),
     }).replace("</", "<\\/")
     gpu_placement_json = repr(gpu_kind)
+    cpu_sensor_json = json.dumps(cpu_sensor_timeline or []).replace("</", "<\\/")
+    cpu_sensor_kind, cpu_sensor_t0 = _place_curve(meta.get("cpu_sensor_t0"), t0, tspan,
+                                                  cpu_sensor_timeline, bias)
+    cpu_sensor_t0_json = "null" if cpu_sensor_t0 is None else repr(float(cpu_sensor_t0))
+    cpu_sensor_placement_json = repr(cpu_sensor_kind)
+    cpu_temp_source = json.dumps(meta.get("cpu_temp_source")).replace("</", "<\\/")
+    cpu_power_source = json.dumps(meta.get("cpu_power_source")).replace("</", "<\\/")
     freq_kind, freq_t0 = _place_curve(meta.get("freq_t0"), t0, tspan,
                                       freq_timeline, bias)
     rss_kind, rss_t0 = _place_curve(meta.get("rss_t0"), t0, tspan,
@@ -2909,7 +3056,8 @@ rows too thin to read, and anything past {MAX_FLAME_DEPTH} rows, fold into the l
 S={samples_json};FREQ={freq_json};FREQ_T0={freq_t0_json};
 RSS={rss_json};RSS_T0={rss_t0_json};RSS_PEAK={rss_peak_json};
 CURVE_PLACEMENT={placement_json};
-GPU={gpu_json};GPU_T0={gpu_t0_json};GPU_MEM_PEAK={gpu_mem_peak_json};GPU_META={gpu_meta_json};GPU_PLACEMENT={gpu_placement_json};
+GPU={gpu_json};GPU_T0={gpu_t0_json};GPU_MEM_PEAK={gpu_mem_peak_json};GPU_GTT_PEAK={gpu_gtt_peak_json};GPU_META={gpu_meta_json};GPU_PLACEMENT={gpu_placement_json};
+CPU_SENS={cpu_sensor_json};CPU_SENS_T0={cpu_sensor_t0_json};CPU_SENS_PLACEMENT={cpu_sensor_placement_json};CPU_TEMP_SRC={cpu_temp_source};CPU_POWER_SRC={cpu_power_source};
 MEM_BACKEND={mem_backend_json};MEM_ROWS={mem_rows_json};MEM_SYM={mem_sym_json};
 MEM_CHART_TITLES={mem_chart_titles};
 MEM_TLB={mem_tlb_json};
